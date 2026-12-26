@@ -9,6 +9,7 @@ const list = {innerHTML: '', querySelectorAll: () => openDetails};
 const context = vm.createContext({
   document: {getElementById: () => list}, expandedId: 33, currentFilter: '', API: '/api',
   screenCache: {},
+  loadUnifiedTaskFeed: async () => { list.innerHTML = cards.map(t => context.renderLegacyTaskRow(t)).join(''); },
   esc: x => String(x).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
   escAttr: x => String(x).replaceAll('"', '&quot;').replaceAll('<', '&lt;'),
   timeAgo: () => '', parseResult: () => null, githubApiWait: () => null,

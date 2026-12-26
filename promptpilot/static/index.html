@@ -1473,7 +1473,7 @@ function taskWorkflowBadge(t) {
 
 function renderLegacyTaskRow(t) {
     const expanded = true;
-    const openPrompts = new Set(Array.from(document.querySelectorAll('.task-prompt-details[open]'), el => el.id));
+    const openPrompts = new Set(Array.from(document.getElementById('taskList').querySelectorAll('.task-prompt-details[open]'), el => el.id));
     const time = timeAgo(t.created_at);
     const resultText = visibleResult(t.result);
     const parsed = parseResult(resultText);

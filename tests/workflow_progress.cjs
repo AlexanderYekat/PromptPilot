@@ -50,7 +50,7 @@ test('manual-gate fallback still requires owner action and never says automatic'
 });
 
 const html=fs.readFileSync(path.join(__dirname,'../promptpilot/static/index.html'),'utf8');
-const select=html.slice(html.indexOf('async function selectWorkflow('),html.indexOf('function workflowProviderOptions('));
+const select=html.slice(html.indexOf('async function fetchWorkflowEvents('),html.indexOf('function workflowProviderOptions('));
 function selectionContext(fetchJSON, cache){
   const rendered=[];const ctx={workflowSelectionSerial:0,selectedWorkflowId:null,selectedWorkflowData:null,workflowCache:cache,API:'/api',fetchJSON,
     document:{querySelectorAll:()=>[],getElementById:()=>({children:[]})},captureWorkflowOpenDetails:()=>new Set(),restoreWorkflowOpenDetails:()=>{},
