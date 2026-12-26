@@ -11,11 +11,12 @@ import threading
 import time
 import unicodedata
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from .config import DB_DIR, DB_PATH
+from . import fix_source_wait
+from .config import DB_DIR, DB_PATH, DB_OBSERVATION_ONLY
 from .models import (
     FindingStatus,
     Stats,
@@ -83,6 +84,31 @@ CREATE TABLE IF NOT EXISTS tasks (
     ,series_id INTEGER REFERENCES task_series(id)
     ,rights TEXT
 );
+
+-- Waiting for a FIX queue snapshot does not reserve GitHub budget.
+CREATE TABLE IF NOT EXISTS pipeline_fix_source_waits (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    series_id INTEGER NOT NULL,
+    profile_hash TEXT NOT NULL,
+    execution TEXT NOT NULL,
+    waiting_since TEXT NOT NULL,
+    seen_revision INTEGER NOT NULL,
+    seen_epoch INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    ready_guard TEXT
+);
+-- Keep MERGE readiness separate: an older worker must never interpret it as a ready FIX.
+CREATE TABLE IF NOT EXISTS pipeline_merge_source_waits (
+    task_id INTEGER PRIMARY KEY REFERENCES pipeline_fix_source_waits(task_id) ON DELETE CASCADE,
+    target TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    ready_guard TEXT
+);
+CREATE TRIGGER IF NOT EXISTS pipeline_fix_source_wait_finished
+AFTER UPDATE OF status ON tasks WHEN NEW.status NOT IN ('pending','running')
+BEGIN
+    DELETE FROM pipeline_fix_source_waits WHERE task_id=NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS task_token_usage (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
@@ -201,6 +227,8 @@ CREATE TABLE IF NOT EXISTS tail_candidates (
     completion_digest TEXT,
     next_check_at TEXT,
     last_reason TEXT,
+    recovery_json TEXT,
+    proof_error TEXT,
     PRIMARY KEY (repository, pr_number)
 );
 CREATE INDEX IF NOT EXISTS idx_tail_candidates_pass
@@ -575,6 +603,8 @@ MIGRATIONS = [
     "CREATE INDEX IF NOT EXISTS idx_tasks_budget_wait ON tasks(budget_wait_scope, status, priority)",
     "ALTER TABLE tasks ADD COLUMN pipeline_priority_restore INTEGER",
     "ALTER TABLE tail_candidates ADD COLUMN classified_revision INTEGER",
+    "ALTER TABLE tail_candidates ADD COLUMN recovery_json TEXT",
+    "ALTER TABLE tail_candidates ADD COLUMN proof_error TEXT",
     """CREATE INDEX IF NOT EXISTS idx_tail_candidates_age
        ON tail_candidates(repository, base, merged_at, pr_number)
        WHERE classified_revision IS NOT revision OR state IN ('ready', 'pending-proof')""",
@@ -670,7 +700,15 @@ def sqlite_error_details(exc: sqlite3.Error) -> dict:
 
 
 @contextmanager
-def _connect(immediate: bool = False):
+def _connect(immediate: bool = False, *, initializing=False):
+    global _deferred_init
+    if DB_OBSERVATION_ONLY.get():
+        raise RuntimeError("a passive observation cannot open a writable connection")
+    if _deferred_init and not initializing:
+        with _deferred_init_lock:
+            if _deferred_init:
+                init_db()
+                _deferred_init = False
     DB_DIR.mkdir(parents=True, exist_ok=True)
     conn = None
     try:
@@ -735,7 +773,7 @@ INIT_DB_BUSY_DELAYS = (0.1, 0.5, 1.0, 2.0, 4.0)
 
 
 def _init_db_once():
-    with _connect() as conn:
+    with _connect(initializing=True) as conn:
         # Journal mode is persistent database state, not a per-connection
         # setting. Reasserting it on every connection needlessly turns an
         # otherwise read-only open into a lock-taking operation and can make a
@@ -1526,6 +1564,22 @@ def recent_working_dirs(limit: int = 8, machine: Optional[str] = None) -> list:
         return [r["working_dir"] for r in rows]
 
 
+class TaskClaimBusy(sqlite3.OperationalError):
+    """SQLite refused entry before the task-claim transaction body ran."""
+
+
+def _is_sqlite_claim_contention(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is not None:
+        # Extended SQLite results retain the primary code in their low byte.
+        return isinstance(code, int) and code & 0xff in (5, 6)  # BUSY, LOCKED
+    # Python 3.10 does not expose SQLite result codes. Only canonical lock
+    # messages qualify; I/O, corruption and other operational errors must fail.
+    message = str(error).lower()
+    return any(message == text or message.startswith(text + ": ") for text in (
+        "database is locked", "database table is locked", "database schema is locked"))
+
+
 def get_next_runnable(
         busy_keys=(), key_fn=None, order_key_fn=None, *,
         budget_wait_scope: str | None = None,
@@ -1548,7 +1602,19 @@ def get_next_runnable(
     """
     now = _now()
     busy = set(busy_keys or ())
-    with _connect(immediate=True) as conn:
+    with ExitStack() as transaction:
+        try:
+            conn = transaction.enter_context(_connect(immediate=True))
+        except sqlite3.OperationalError as exc:
+            # _connect has not yielded: no pause/fairness/selection or task
+            # mutation has run. Do not catch body/commit/rollback errors here.
+            if not _is_sqlite_claim_contention(exc):
+                raise
+            deferred = TaskClaimBusy(str(exc))
+            for name in ("sqlite_errorcode", "sqlite_errorname"):
+                if hasattr(exc, name):
+                    setattr(deferred, name, getattr(exc, name))
+            raise deferred from exc
         # Atomic with maintenance admission: a drain cannot miss a new claim.
         if conn.execute("SELECT 1 FROM settings WHERE key='deployment_drain'").fetchone():
             return None
@@ -1589,7 +1655,10 @@ def get_next_runnable(
         # conflicting ones. Rows are materialised before any UPDATE so claiming
         # one doesn't disturb the iteration.
         candidate_locks = conn.execute('SELECT 1 FROM workflow_candidate_locks LIMIT 1').fetchone()
-        limit_clause = "" if (candidate_locks or busy or order_key_fn is not None
+        source_task_id = fix_source_wait.preferred(conn, now)
+        merge_task_id = fix_source_wait.preferred_merge(conn, now)
+        has_source_waiter = source_task_id is not None or merge_task_id is not None
+        limit_clause = "" if (candidate_locks or busy or order_key_fn is not None or has_source_waiter
                               or fairness_task_id is not None) else " LIMIT 1"
         rows = conn.execute(
             f"""SELECT * FROM tasks
@@ -1615,8 +1684,9 @@ def get_next_runnable(
             if order_key_fn is not None and policy_rank is None:
                 continue
             fairness_rank = 0 if task.id == fairness_task_id else 1
-            candidates.append(((fairness_rank, policy_rank), position, task))
-        if order_key_fn is not None or fairness_task_id is not None:
+            source_rank = (task.id != merge_task_id, task.id != source_task_id)
+            candidates.append(((fairness_rank, source_rank, policy_rank), position, task))
+        if order_key_fn is not None or fairness_task_id is not None or has_source_waiter:
             candidates.sort(key=lambda item: (item[0], item[1]))
         for _rank, _position, task in candidates:
             started_at = _now()
@@ -1627,6 +1697,10 @@ def get_next_runnable(
                 (started_at, task.id),
             )
             if cur.rowcount:
+                if task.id == merge_task_id:
+                    conn.execute("UPDATE pipeline_merge_source_waits SET ready_guard=NULL WHERE task_id=?", (task.id,))
+                if task.id == source_task_id:
+                    conn.execute("UPDATE pipeline_fix_source_waits SET ready_guard=NULL WHERE task_id=?", (task.id,))
                 return get_task(task.id, conn=conn)
         return None
 
@@ -1909,7 +1983,8 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
                *, hard_not_before: bool = False,
                budget_wait_scope: str | None = None,
                budget_wait_revision: int | None = None,
-               expected_started_at=None) -> bool:
+               source_wait: dict | None = None,
+               expected_started_at=None, honor_cancel: bool = False) -> bool:
     """Return a claimed task to pending without consuming a retry attempt.
 
     Used by deterministic pipeline dependency gates. This is waiting, not a
@@ -1939,7 +2014,7 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
     elif budget_wait_revision is not None:
         raise ValueError("budget wait revision requires a scope")
     deadline = _to_utc_iso(next_run_at)
-    with _connect(immediate=budget_wait_scope is not None) as conn:
+    with _connect(immediate=budget_wait_scope is not None or source_wait is not None) as conn:
         # Close the release-before-defer race. If the reservation ledger moved
         # after admission observed contention, the sole wake may already have
         # happened. Requeue immediately, but preserve the durable priority
@@ -1956,6 +2031,9 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
         if attempt is not None:
             where += " AND started_at = ?"
             values.append(attempt)
+        if honor_cancel:
+            where += " AND NOT EXISTS (SELECT 1 FROM settings WHERE key=? AND value='1')"
+            values.append(f"cancel_task:{task_id}")
         cur = conn.execute(
             """UPDATE tasks SET status = 'pending', scheduled_at = ?,
                       next_run_at = ?, started_at = NULL,
@@ -1972,6 +2050,10 @@ def defer_task(task_id: int, next_run_at: datetime, reason: str = None,
             values,
         )
         if cur.rowcount:
+            if source_wait is not None and not hard_not_before and budget_wait_scope is None:
+                fix_source_wait.record(conn, task_id, source_wait, reason)
+            elif not (budget_wait_scope and reason and fix_source_wait.retain_merge_budget_wait(conn, task_id, reason)):
+                conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
             _drop_cancel_flag(conn, task_id)
             _release_task_pipeline_targets(conn, task_id, attempt)
         return cur.rowcount > 0
@@ -2048,6 +2130,8 @@ def update_priority(task_id: int, priority: int) -> bool:
                WHERE id = ? AND status IN ('pending', 'rate_limited')""",
             (priority, _now(), task_id),
         )
+        if cur.rowcount:
+            conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
         return cur.rowcount > 0
 
 
@@ -2290,7 +2374,7 @@ SERIES_EDITABLE_FIELDS = ("title", "base_recurrence", "temporary_recurrence",
                           "model", "effort", "priority", "task_timeout")
 
 
-def update_series(series_id: int, fields: dict) -> bool:
+def update_series(series_id: int, fields: dict, *, connection=None) -> bool:
     fields = {k: v for k, v in fields.items() if k in SERIES_EDITABLE_FIELDS}
     if not fields:
         return False
@@ -2305,7 +2389,7 @@ def update_series(series_id: int, fields: dict) -> bool:
         fields["temporary_empty_count"] = 0
     fields["updated_at"] = _now()
     sets = ", ".join(f"{k} = ?" for k in fields)
-    with _connect(immediate=True) as conn:
+    with (_connect(immediate=True) if connection is None else nullcontext(connection)) as conn:
         current = conn.execute(
             "SELECT provider FROM task_series WHERE id = ? AND ended_at IS NULL",
             (series_id,),
@@ -3189,7 +3273,11 @@ def resolve_pipeline_item_hold(series_id: int, number: int, *, expected_head: st
                                       separators=(",", ":"), allow_nan=False)))
         return receipt
 
-def series_action(series_id: int, action: str, *, retry_blocked: bool = False) -> bool:
+def series_action(series_id: int, action: str, *, retry_blocked: bool = False,
+                  preserve_holds: bool = False) -> bool:
+    """Maintenance resumes can retain item holds without rearming blocked targets."""
+    if preserve_holds and (action != "resume" or retry_blocked):
+        raise ValueError("preserve_holds requires a resume without retries")
     with _connect(immediate=True) as conn:
         row = conn.execute("SELECT * FROM task_series WHERE id = ?", (series_id,)).fetchone()
         if not row:
@@ -3221,8 +3309,9 @@ def series_action(series_id: int, action: str, *, retry_blocked: bool = False) -
                 (now, series_id),
             ).rowcount > 0
             if resumed:
-                conn.execute("DELETE FROM settings WHERE key = ?",
-                             (f"pipeline_item_holds:v1:{series_id}",))
+                if not preserve_holds:
+                    conn.execute("DELETE FROM settings WHERE key = ?",
+                                 (f"pipeline_item_holds:v1:{series_id}",))
                 conn.execute(
                     "DELETE FROM settings WHERE key = ?",
                     (_pipeline_repeat_blocker_pause_key(series_id),),
@@ -3462,7 +3551,7 @@ def wake_series_once(series_id: Optional[int], latch_key: str,
 
 
 def wake_series_group_once(series_ids: list[int], latch_key: str,
-                           fingerprint: Optional[str], *, cache_guard: dict) -> list[int]:
+                           fingerprint: Optional[str], *, cache_guard: dict, expected_setting: tuple[str, str] | None = None) -> list[int]:
     """Atomically apply one diagnostic wake to every configured replica."""
     normalized = []
     for value in series_ids:
@@ -3473,6 +3562,9 @@ def wake_series_group_once(series_ids: list[int], latch_key: str,
             "SELECT value FROM settings WHERE key = 'worker_paused'"
         ).fetchone()
         if paused and paused["value"] == "1":
+            return []
+        if expected_setting is not None and not conn.execute(
+                "SELECT 1 FROM settings WHERE key=? AND value=?", expected_setting).fetchone():
             return []
         if not _pipeline_cache_guard_matches(conn, cache_guard):
             return []
@@ -3648,6 +3740,8 @@ def update_task_fields(task_id: int, fields: dict) -> bool:
             "WHERE id = ? AND status IN ('pending', 'rate_limited')",
             (*values, task_id),
         )
+        if cur.rowcount and (explicit_reschedule or "priority" in fields):
+            conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
         return cur.rowcount > 0
 
 
@@ -3711,7 +3805,7 @@ def add_pipeline_snapshot(profile_id: str, repository: str, payload: dict,
 
 
 def list_pipeline_snapshots(profile_id: str, since: Optional[datetime] = None,
-                            limit: int = 1000) -> list[dict]:
+                            limit: int = 1000, *, profile_hash: Optional[str] = None) -> list[dict]:
     """Return profile snapshots oldest-first for trend calculations."""
     clauses = ["profile_id = ?"]
     params: list = [profile_id]
@@ -3720,15 +3814,27 @@ def list_pipeline_snapshots(profile_id: str, since: Optional[datetime] = None,
         params.append(_to_utc_iso(since))
     params.append(max(1, min(int(limit), 10000)))
     with _connect() as conn:
+        # Dashboard history can exceed 100 MiB. Map reads on this connection
+        # only, and retain only the selected profile's decoded observations.
+        if profile_hash is not None:
+            conn.execute("PRAGMA mmap_size=268435456")
         rows = conn.execute(
             f"""SELECT id, profile_id, repository, captured_at, payload_json
                 FROM pipeline_snapshots WHERE {' AND '.join(clauses)}
                 ORDER BY captured_at ASC LIMIT ?""",
             params,
-        ).fetchall()
-    return [{"id": row["id"], "profile_id": row["profile_id"],
-             "repository": row["repository"], "captured_at": row["captured_at"],
-             "payload": json.loads(row["payload_json"])} for row in rows]
+        )
+        result = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            # Filter after LIMIT to preserve the original trend window.
+            if profile_hash is not None and (
+                    not isinstance(payload, dict) or payload.get("profile_hash") != profile_hash):
+                continue
+            result.append({"id": row["id"], "profile_id": row["profile_id"],
+                           "repository": row["repository"], "captured_at": row["captured_at"],
+                           "payload": payload})
+        return result
 
 
 _PIPELINE_SNAPSHOT_LOOKUP_LIMIT = 64
@@ -4760,11 +4866,13 @@ def record_pipeline_github_rate_snapshot(
 
 def get_pipeline_github_rate_snapshot(scope: str) -> Optional[dict]:
     """Return the last locally observed GitHub limits without network I/O."""
-    key = _pipeline_github_rate_snapshot_key(scope)
     with _connect() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = ?", (key,)
-        ).fetchone()
+        return _read_pipeline_github_rate_snapshot(conn, scope)
+
+
+def _read_pipeline_github_rate_snapshot(conn, scope: str) -> Optional[dict]:
+    key = _pipeline_github_rate_snapshot_key(scope)
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     if row is None:
         return None
     try:
@@ -5035,6 +5143,7 @@ def reserve_pipeline_github_budget(
         if final_source_cost is not None:
             reservation["final_source_cost"] = final_source_cost
         active.append(reservation)
+        conn.execute("DELETE FROM pipeline_fix_source_waits WHERE task_id=?", (task_id,))
         _write_pipeline_budget_reservations(conn, key, active)
         revision = _advance_pipeline_github_budget_revision(conn, scope)
         conn.execute(
@@ -6740,5 +6849,9 @@ def list_workflow_events(workflow_id: str, after_seq: int = 0,
         return [_row_to_workflow_event(row) for row in rows]
 
 
-# Auto-init on import
-init_db()
+# Preserve normal startup. If a passive observer imported us first, initialize
+# on the first ordinary connection, including for callers sharing the process.
+_deferred_init = DB_OBSERVATION_ONLY.get()
+_deferred_init_lock = threading.Lock()
+if not _deferred_init:
+    init_db()

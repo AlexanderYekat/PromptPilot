@@ -3,6 +3,7 @@
 A checkpoint records the GitHub identities the project procedure observed. It
 never authorizes a GitHub write, consumes a gate, or declares a PR completed.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ from . import fallback_handoff, project_pipeline as pp
 
 RECOVERY = "integration-merge-recovery"
 NEXT_STEP = "confirm-base-sync-done"
+PROFILE_CHANGED = "election_profile_changed"
 SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -45,6 +47,19 @@ def _load(conn, profile, lease, number, head):
             saved.get("tree"), saved.get("intent")):
         raise ValueError("saved MERGE checkpoint is inconsistent")
     return saved
+
+
+def confirmation_matches(conn, profile_id, lease, target, checkpoint):
+    local = _load(conn, profile_id, lease, target["number"], target["head"])
+    if local is not None:
+        return local == checkpoint
+    from .pool_worker import current
+    attempt = current.get()
+    return (getattr(attempt, "sharing", False)
+            and getattr(attempt, "elected_checkpoint", None) == checkpoint
+            and checkpoint["profile"] == profile_id and checkpoint["repository"] == lease["repository"]
+            and checkpoint["config_sha256"] == lease["config_sha256"]
+            and checkpoint["number"] == target["number"] and checkpoint["to"] == target["head"])
 
 
 def recovery_hint(profile, lease):
@@ -125,6 +140,29 @@ def confirmation_source(data, profile_id, profile, admission):
     return dict(data, cache=result_cache)
 
 
+def election_source_state(data, profile_id, profile, lease):
+    """Require a fresh local publication matching the ordinary signed election."""
+    from . import pipeline_insights as pi
+
+    state = pi._required_snapshot_state(data, profile, "merge")
+    if state:
+        return state
+    token = data["cache"].get("token")
+    if (data.get("profile_id") != profile_id or data.get("repository") != lease["repository"]
+            or lease["repository"] != profile.get("repository") or not isinstance(token, dict)
+            or token.get("profile_hash") != pi._profile_fingerprint(profile)
+            or type(token.get("revision")) is not int or type(token.get("epoch")) is not int):
+        return "MERGE Source has no matching publication token"
+    health = data.get("diagnostics")
+    if not isinstance(health, dict) or health.get("errors") or health.get("checker_failed"):
+        return "MERGE Source checker unavailable"
+    try:
+        fallback_handoff.health_gate(health, "merge", lease["target"], election=True)
+    except pp.PipelineError as exc:
+        return str(exc)
+    return None
+
+
 def _wait_key(task):
     # One bounded observation per ordinary series, never a cross-task gate.
     return f"pipeline_merge_source_wait:v1:{task.series_id}"
@@ -194,7 +232,14 @@ def prepare_source(task, profile_id, profile):
     fingerprint = pi._profile_fingerprint(profile)
     marker = _take_source_wait(task, profile_id, fingerprint)
     if marker is None:
-        return None
+        from .pool_merge import active_hint
+        hint = active_hint()
+        if not hint:
+            return None
+        # An advisory hint can ask for a fresh snapshot, never select a target.
+        from .pool import portable_merge
+        portable_merge(hint)
+        marker = {"checkpoint": dict(hint, repository=profile["repository"])}
     checkpoint = marker["checkpoint"]
     busy_until = marker.get("busy_until")
     if checkpoint["repository"] != profile.get("repository"):
@@ -268,7 +313,56 @@ def _gate_file(task_id, path):
     return lease, token
 
 
-def _passive_source_state(conn, lease, profile_id, profile, data):
+def _reviewed_parent_hint(candidate, head):
+    if (not isinstance(candidate, dict)
+            or set(candidate) != {"from", "base", "to", "source", "current_head_reviewed",
+                                  "from_review", "consumer_must_verify"}):
+        return False
+    old, base, tip = (candidate[k] for k in ("from", "base", "to"))
+    former_review = candidate["from_review"]
+    return (all(isinstance(s, str) and SHA.fullmatch(s) for s in (old, base, tip))
+            and len({old, base, tip}) == 3 and tip == head
+            and candidate["source"] == "head_parents" and candidate["current_head_reviewed"] is True
+            and isinstance(former_review, dict) and former_review.get("sha") == old
+            and candidate["consumer_must_verify"] == ["base_ancestry", "merge_tree", "required_checks", "timeline_epoch"])
+
+
+def recovery_history(data, lease):
+    """Fingerprint reviewed parents already present at election, only for passive waiting.
+
+    None means no recovery history. False means candidate evidence is inconsistent.
+    Parentage never proves a branch write or its outcome.
+    """
+    health = data.get("diagnostics") or {}
+    target = lease["target"]
+    owner = health.get("integration_owner") or {}
+    rows = health.get("merge_executable") or []
+    candidate = owner.get("base_sync_candidate")
+    matching = [row for row in rows if row.get("number") == target["number"]]
+    row_candidates = [row.get("base_sync_candidate") for row in matching]
+    if candidate is None and all(value is None for value in row_candidates):
+        return None
+    if data.get("repository") != lease["repository"]:
+        return False
+    if target["stage"] == "merge" and health.get("integration_owner") is None:
+        # Health also reports parentage for an ordinary, independently
+        # reviewed merge commit. Only an integration owner gives it a recovery
+        # role. Actual local checkpoint and pending-send checks are separate.
+        if (len(matching) == 1 and all(matching[0].get(k) == v for k, v in target.items())
+                and _reviewed_parent_hint(row_candidates[0], target["head"])):
+            return None
+        return False
+    if (target["stage"] != RECOVERY
+            or any(owner.get(k) != v for k, v in target.items())
+            or len(rows) != 1 or any(rows[0].get(k) != v for k, v in target.items())
+            or not _reviewed_parent_hint(candidate, target["head"])
+            or candidate["from_review"] != {"state": "missing", "sha": candidate["from"]}):
+        return False
+    fingerprint = pp.digest(candidate)
+    return fingerprint if pp.digest(row_candidates[0]) == fingerprint else False
+
+
+def _passive_source_state(conn, lease, profile_id, profile, data, *, elected_history=None):
     from . import pipeline_insights as pi, pipeline_item_holds as holds
 
     target = lease["target"]
@@ -281,7 +375,6 @@ def _passive_source_state(conn, lease, profile_id, profile, data):
         raise ValueError("malformed cached MERGE observation")
     owner = health.get("integration_owner") or {}
     if (not isinstance(owner, dict) or target["stage"] not in {"merge", RECOVERY}
-            or owner.get("base_sync_candidate") is not None
             or _load(conn, profile_id, lease, target["number"], target["head"]) is not None
             or conn.execute("SELECT 1 FROM settings WHERE key=?",
                             (pending_key(lease["repository"], target),)).fetchone()):
@@ -290,6 +383,9 @@ def _passive_source_state(conn, lease, profile_id, profile, data):
     if owner.get("stage") == RECOVERY:
         expected["stage"] = RECOVERY
     fallback_handoff.health_gate(health, "merge", expected, election=True)
+    history = recovery_history(data, lease)
+    if history is False or history != elected_history:
+        raise ValueError("post-update or unresolved MERGE send requires canonical reconciliation")
     queues = [q for q in data.get("queues", []) if q.get("id") == "merge"]
     if (data.get("profile_id") != profile_id or data.get("repository") != lease["repository"]
             or health.get("errors") or health.get("checker_failed")
@@ -315,7 +411,7 @@ def _passive_source_state(conn, lease, profile_id, profile, data):
     return state, token
 
 
-def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
+def _election_records(conn, task, lease, gate):
     from . import pipeline_item_holds as holds
 
     target = lease["target"]
@@ -332,15 +428,57 @@ def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
                 records[key] = baseline
     if not records:
         raise ValueError("ordinary MERGE election baseline is absent")
+    return records
+
+
+def election_scope_hash(profile):
+    """Keep the MERGE/REVIEW contracts, checker and profile settings bound to the election."""
+    from . import pipeline_insights as pi
+
+    queues = [queue if queue["id"] in {"merge", "review"} else
+              {key: value for key, value in queue.items() if key != "query"}
+              for queue in profile["queues"]]
+    return pi._profile_fingerprint({**profile, "queues": queues})
+
+
+def _bound_source_state(conn, records, lease, profile_id, profile, data):
+    from . import db, pipeline_insights as pi
+
+    first = next(iter(records.values()))["merge_source_election"]
+    history = first.get("recovery_history")
+    initial = first.get("source_token") or {}
+    state, token = _passive_source_state(conn, lease, profile_id, profile, data, elected_history=history)
+    for baseline in records.values():
+        proof = baseline["merge_source_election"]
+        if proof.get("recorded_head") or proof.get("handoff"):
+            raise ValueError("a recorded MERGE send requires canonical reconciliation")
+        if (proof.get("recovery_history") != history or proof.get("source_token") != initial
+                or type(initial.get("revision")) is not int or initial["revision"] > token["revision"]
+                or type(initial.get("epoch")) is not int or initial["epoch"] > token["epoch"]):
+            raise ValueError("Source is outside this ordinary election")
+    if initial.get("profile_hash") != token["profile_hash"]:
+        # Only retire this attempt. A later publication cannot transfer the
+        # signed election, reservation or authority to the replacement profile.
+        old_hash = initial.get("profile_hash")
+        issued, published = initial.get("generated_at"), token.get("generated_at")
+        if (not isinstance(old_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", old_hash)
+                or initial.get("scope_hash") != election_scope_hash(profile)
+                or data["cache"].get("profile_hash") != token["profile_hash"]
+                or not 0 <= initial["revision"] < token["revision"] or initial["epoch"] < 0
+                or type(issued) not in (int, float) or type(published) not in (int, float)
+                or not 0 < issued <= published or not 0 <= time.time() - published < pi._CACHE_TTL_SECONDS
+                or any(row["number"] == lease["target"]["number"] for row in
+                       db.list_pipeline_target_reservations(repository=lease["repository"]))):
+            raise ValueError("Source is outside this ordinary election")
+        return PROFILE_CHANGED, token
+    return state, token
+
+
+def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
+    records = _election_records(conn, task, lease, gate)
     state, error = None, None
     try:
-        state, token = _passive_source_state(conn, lease, profile_id, profile, data)
-        for baseline in records.values():
-            initial = baseline["merge_source_election"].get("source_token") or {}
-            if (initial.get("profile_hash") != token["profile_hash"]
-                    or type(initial.get("revision")) is not int or initial["revision"] > token["revision"]
-                    or type(initial.get("epoch")) is not int or initial["epoch"] > token["epoch"]):
-                raise ValueError("Source is outside this ordinary election")
+        state, _ = _bound_source_state(conn, records, lease, profile_id, profile, data)
     except (pp.PipelineError, ValueError, TypeError, KeyError, AttributeError) as exc:
         state, error = None, str(exc)
     # An authenticated later refusal also invalidates an earlier wait receipt.
@@ -349,6 +487,7 @@ def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
         conn.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(baseline), key))
     if error is not None:
         return {"state": "refused", "reason": error, "product_mutation_authorized": False}
+    target = lease["target"]
     result = {"state": "wait" if state else "observed", "reason": state,
               "number": target["number"], "head": target["head"], "product_mutation_authorized": False}
     if state:
@@ -356,7 +495,7 @@ def _pre_send_wait(conn, task, lease, gate, profile_id, profile, data):
     return result
 
 
-def _apply(args, env):
+def _apply(args, env, *, claim_prepared_scan=False, expected_guard=None):
     raw = env.get("PP_TASK_ID", "")
     marker = env.get("PP_TASK_STARTED_AT")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", raw) or int(raw) >= 2**63 or not marker:
@@ -374,7 +513,8 @@ def _apply(args, env):
         raise ValueError("MERGE checkpoint requires costed Native admission")
     lease, token = _gate_file(task_id, args.lease_file)
     target = lease["target"]
-    passive = args.operation == "source-wait"
+    passive = args.operation in {"source-wait", "before-intent-wait", "before-intent-source",
+                                 "resume-intent-source", "branch-send-plan"}
     if (lease.get("target_reservation") or lease["repository"] != profile.get("repository")
             or target["number"] != args.number or not SHA.fullmatch(args.old if passive else args.to)):
         raise ValueError("MERGE checkpoint target differs from the signed ordinary election")
@@ -394,12 +534,41 @@ def _apply(args, env):
     with db._connect(immediate=not reading) as conn:
         if reading:
             conn.execute("BEGIN")
-        guard = db._pipeline_source_refresh_state(
-            conn, policy["lease_scope"], task_id, args.profile, "merge", policy["costs"])["guard"]
+        ledger = db._pipeline_source_refresh_state(
+            conn, policy["lease_scope"], task_id, args.profile, "merge", policy["costs"])
+        guard = ledger["guard"]
+        if expected_guard is not None and guard != expected_guard:
+            raise ValueError("prepared MERGE reservation changed")
         row = conn.execute("SELECT merge_checkpoint_gate FROM tasks WHERE id=?", (task_id,)).fetchone()
         if (guard["route"] != "fallback_targeted" or guard["started_at"] != marker
                 or row["merge_checkpoint_gate"] != pp.digest([marker, token])):
             raise ValueError("checkpoint requires this attempt's admitted gate lease")
+        if args.operation == "branch-send-plan":
+            from . import fallback_handoff
+            adapter = pp.load_config(args.config)
+            if (target["stage"] not in {"merge", RECOVERY}
+                    or not Path(args.config).is_absolute()
+                    or fallback_handoff.config_digest(adapter) != lease["config_sha256"]):
+                raise ValueError("branch send plan differs from the exact signed adapter")
+            records = _election_records(conn, task, lease, row["merge_checkpoint_gate"])
+            state, source = _bound_source_state(conn, records, lease, args.profile, profile, data)
+            if state is None and not db._pipeline_cache_guard_matches(
+                    conn, pi._wake_cache_guard(args.profile, profile, data["cache"])):
+                state = "invalidated"
+            if state:
+                return {"state": "wait", "reason": state, "product_mutation_authorized": False}
+            return {"adapter": adapter, "guard": guard, "source": source}
+        if args.operation in {"before-intent-wait", "before-intent-source", "resume-intent-source"}:
+            from . import merge_pre_intent_wait
+            if not merge_pre_intent_wait.enabled(matched[2], profile):
+                raise ValueError("pre-intent Source waiting is not enabled for this queue")
+            if args.operation in {"before-intent-source", "resume-intent-source"}:
+                return merge_pre_intent_wait.prepared_state(conn, task, lease, row["merge_checkpoint_gate"],
+                    args, profile, data, ledger, claim_scan=claim_prepared_scan)
+            prepare_local = (getattr(args, "prepare_local", False)
+                             and ledger["final_source_cost"] == policy["costs"]["insights"])
+            return merge_pre_intent_wait.observe(conn, task, lease, row["merge_checkpoint_gate"],
+                                                 args.profile, profile, data, args.base, prepare_local=prepare_local)
         if passive:
             return _pre_send_wait(conn, task, lease, row["merge_checkpoint_gate"], args.profile, profile, data)
         saved = _load(conn, args.profile, lease, args.number, args.to)
@@ -415,6 +584,11 @@ def _apply(args, env):
                 conn.execute("INSERT INTO settings (key,value) VALUES (?,?)", (key, json.dumps(facts)))
             saved, state = facts, "recorded"
             transferred = _handoff(conn, task, lease, row["merge_checkpoint_gate"], facts)
+            if transferred:
+                from .pool_merge import OUTBOX
+                conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                             (OUTBOX + str(task.series_id), json.dumps({
+                                 "task": task.id, "started": task.started_at.isoformat(), "checkpoint": facts})))
     result = {"state": state, "checkpoint": saved, "product_mutation_authorized": False}
     if not reading and transferred:
         result.update(next_step="native-confirmation", result_line="ИТОГ: ПУСТО — ожидание подтверждения обновления ветки")
@@ -432,13 +606,18 @@ def _handoff(conn, task, lease, gate, facts):
             continue
         measured = json.loads(row["value"])
         election = measured.get("merge_source_election") or {}
-        if (measured.get("task_id") != task.id or election.get("native_done") is not True
+        if (measured.get("task_id") != task.id
                 or election.get("started_at") != task.started_at.isoformat() or election.get("gate") != gate
                 or (election.get("number"), election.get("head")) != (target["number"], target["head"])):
             continue
-        election["handoff"] = facts
+        # A cached Source may still show the old HEAD after the branch write.
+        # Invalidate its pre-send wait in the same transaction as the checkpoint.
+        election.pop("wait", None)
+        election["recorded_head"] = facts["to"]
+        if election.get("native_done") is True:
+            election["handoff"] = facts
+            transferred = True
         conn.execute("UPDATE settings SET value=? WHERE key=?", (json.dumps(measured), key))
-        transferred = True
     return transferred
 
 
@@ -462,24 +641,67 @@ def handed_off(conn, series_id, task_id, raw):
 
 def add_arguments(parser):
     operations = parser.add_subparsers(dest="operation", required=True)
-    for name in ("record", "read", "source-wait"):
+    source_ops = {"before-intent-source", "resume-intent-source"}
+    for name in ("record", "read", "source-wait", "before-intent-wait", "before-intent-source",
+                 "resume-intent-source", "branch-send-plan"):
         op = operations.add_parser(name)
         op.add_argument("--profile", required=True)
         op.add_argument("--number", required=True, type=int)
         op.add_argument("--lease-file", required=True)
-        if name != "source-wait":
+        if name in {"record", "read", "branch-send-plan"}:
             op.add_argument("--to", required=True)
         if name != "read":
             op.add_argument("--from", dest="old", required=True)
-        if name == "record":
+        if name in {"record", "before-intent-wait", "branch-send-plan"} | source_ops:
             op.add_argument("--base", required=True)
+        if name == "before-intent-wait":
+            op.add_argument("--prepare-local", action="store_true",
+                            help="allow local tree preparation with an unused final Source reserve")
+        if name in {"record", "branch-send-plan"} | source_ops:
             op.add_argument("--tree", required=True)
+        if name in source_ops | {"branch-send-plan"}:
+            op.add_argument("--working-dir", required=True)
+        if name in source_ops:
+            op.add_argument("--passive-only", action="store_true")
+        if name in {"record", "resume-intent-source", "branch-send-plan"}:
             op.add_argument("--intent", required=True, type=int)
 
 
 def execute(args):
     try:
-        result = _apply(args, os.environ)
+        if args.operation == "branch-send-plan":
+            from . import merge_branch_plan
+            start = _apply(args, os.environ)
+            if start.get("state") == "wait":
+                result = start
+            else:
+                result = merge_branch_plan.prepare(pp.GitHub(), start["adapter"], args)
+                final = _apply(args, os.environ, expected_guard=start["guard"])
+                if final.get("state") == "wait":
+                    result = final
+                elif (final["source"]["profile_hash"] != start["source"]["profile_hash"]
+                        or final["source"]["revision"] < start["source"]["revision"]
+                        or final["source"]["epoch"] < start["source"]["epoch"]):
+                    raise ValueError("branch send plan lost its Source observation")
+        elif args.operation in {"before-intent-source", "resume-intent-source"}:
+            from . import merge_pre_intent_wait
+            result = merge_pre_intent_wait.prepare_source(args, os.environ)
+            if result["state"] == "wait" and args.operation == "resume-intent-source":
+                passive_args = argparse.Namespace(**dict(vars(args), operation="source-wait"))
+                passive = _apply(passive_args, os.environ)
+                if passive["state"] in {"refused", "wait"}:
+                    result = passive
+            elif result["state"] == "wait":
+                # Retain the same durable publication wake/passive wait as an ordinary refusal.
+                passive_args = argparse.Namespace(**dict(vars(args), operation="before-intent-wait"))
+                passive = _apply(passive_args, os.environ)
+                if passive["state"] in {"refused", "wait"}:
+                    result = passive
+        else:
+            result = _apply(args, os.environ)
+        if args.operation in {"before-intent-wait", "before-intent-source"} and result["state"] == "wait":
+            from . import merge_pre_intent_wait
+            merge_pre_intent_wait.catch_up(args.profile, result["reason"])
     except (pp.PipelineError, ValueError, KeyError, TypeError, OSError, sqlite3.Error) as exc:
         result = {"state": "refused", "reason": str(exc), "product_mutation_authorized": False}
     print(json.dumps(result, ensure_ascii=False))

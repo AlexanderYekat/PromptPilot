@@ -3,6 +3,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from threading import Event
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -362,10 +363,14 @@ def test_target_heartbeat_runs_independently_of_provider_poll(
         ownership_kind="headless")
     real_renew = isolated_db.renew_pipeline_target_reservation
     renewals = []
+    renewed_twice = Event()
 
     def observed_renew(*args, **kwargs):
+        result = real_renew(*args, **kwargs)
         renewals.append(time.monotonic())
-        return real_renew(*args, **kwargs)
+        if len(renewals) >= 2:
+            renewed_twice.set()
+        return result
 
     monkeypatch.setattr(
         isolated_db, "renew_pipeline_target_reservation", observed_renew)
@@ -374,9 +379,11 @@ def test_target_heartbeat_runs_independently_of_provider_poll(
         task_started_at=running.started_at.astimezone(timezone.utc).isoformat(),
         ownership_kind="headless", ttl_seconds=300, interval_seconds=0.01)
     heartbeat.start()
-    time.sleep(0.045)
-    heartbeat.stop()
-    isolated_db.mark_failed(running.id, "done")
+    try:
+        renewed_twice.wait(timeout=2)
+    finally:
+        heartbeat.stop()
+        isolated_db.mark_failed(running.id, "done")
 
     assert len(renewals) >= 2
 
@@ -475,6 +482,35 @@ def test_review_election_reserves_then_selects_next_candidate(
     assert repeated_reservation["token"] == second_reservation["token"]
     assert replacement_first["number"] == 10
     assert exhausted is None
+
+
+def test_ordinary_review_admission_keeps_preparation_and_completion_out_of_prompt(
+        isolated_db, monkeypatch, tmp_path):
+    from pathlib import Path
+
+    isolated_db.create_task(TaskCreate(prompt="Project - REVIEW", working_dir=str(tmp_path), recurrence="15m"))
+    task = isolated_db.get_next_runnable()
+    queue = {
+        "id": "review",
+        "execution": {"mode": "tool", "command": ["pipelinectl", "next", "review"],
+                      "prepare_review": ["check", "{stage}"]},
+    }
+    monkeypatch.setattr(pipeline_insights, "_matching_queue",
+                        lambda _task: ("p", {"repository": "owner/repo"}, queue))
+    monkeypatch.setattr(pipeline_insights, "_tool_available", lambda *_args: (True, ""))
+    monkeypatch.setattr(pipeline_insights, "_tool_preflight", lambda *_args, **_kwargs: {
+        "action": "audit", "target": _candidate(10, HEAD_A), "lease": "opaque",
+    })
+    route = pipeline_insights.execution_route(task, "full skill", str(tmp_path))
+
+    assert route["action"] == "prompt"
+    assert "full skill" not in route["prompt"] and "opaque" not in route["prompt"]
+    handoff = route["prepared_review"]
+    assert handoff["repository"] == "owner/repo"
+    assert handoff["number"] == 10 and handoff["head"] == HEAD_A
+    assert handoff["prepare"] == ["check", "review"]
+    assert handoff["complete"][:-1] == ["pipelinectl", "complete", "review", "--lease-file"]
+    assert Path(handoff["complete"][-1]).read_text(encoding="ascii") == "opaque"
 
 
 def test_integration_owner_and_content_review_use_distinct_replica_reservations(
@@ -852,6 +888,8 @@ def test_cached_dashboard_health_is_red_for_invalid_replica_set(
     assert result["health"]["label"] == "невалидная конфигурация реплик"
     assert "review" in result["health"]["reason"]
     assert result["queues"][0]["task_error"] == series[0]["next_error"]
+    assert result["tail"]["state"] == "unobserved"
+    assert result["tail"]["repository"] is None
 
 
 def test_replica_set_is_invalid_when_worker_has_too_few_slots(

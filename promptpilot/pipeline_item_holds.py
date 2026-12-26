@@ -179,6 +179,68 @@ def prepare(task, queue, data, *, verified_progress=None):
     return sorted(excluded)
 
 
+def ordinary_merge_hold(task, profile_id, profile, queue, data, working_dir=None):
+    """Return whether the first ordinary PR is held and an optional local defer."""
+    from pathlib import Path
+
+    from . import fallback_handoff, merge_checkpoint, merge_ci_dispatch, pipeline_insights as pi
+    from . import project_pipeline as pp
+    from .merge_progress_probe import native_adapter_path
+
+    if not _task_identity(task) or not merge_ci_dispatch.enabled(queue, profile):
+        return False, None
+    repo = profile.get("repository")
+    if (data.get("profile_id") != profile_id or data.get("repository") != repo
+            or pi._required_snapshot_state(data, profile, "merge") is not None):
+        return False, None
+    try:
+        health = data["diagnostics"]
+        candidates = health.get("merge_executable")
+        if health.get("integration_owner") is not None or not candidates or candidates[0].get("stage") != "merge":
+            return False, None
+        raw = db.get_setting(PREFIX + str(task.series_id))
+        if not raw:
+            return False, None
+        fallback_handoff.validate_health(health)
+        number, head = candidates[0]["number"], candidates[0]["head"]
+        holds = json.loads(raw)
+        hold = holds.get(str(number)) if isinstance(holds, dict) else None
+        if (not isinstance(hold, dict) or type(hold.get("at")) not in {int, float}
+                or not 0 <= time.time() - hold["at"] < TTL):
+            return False, None
+        if "fingerprint" in hold:
+            current = (fingerprints(data, queue) or {}).get(str(number))
+            unchanged = current is not None and hold["fingerprint"] == current
+        else:
+            unchanged = hold.get("stage") == "merge" and hold.get("head") == _candidate_head(data, number, "merge")
+        if not unchanged or pi._queue_replica_count(queue) != 1:
+            return False, None
+        execution = queue["execution"]
+        command = pi._tool_command(execution, "merge")
+        root = working_dir or getattr(task, "working_dir", None) or (db.get_series(task.series_id) or {}).get("working_dir")
+        path = native_adapter_path(pi, execution, command, Path(root or "."))
+        if path is None:
+            return False, None
+        config = pp.load_config(str(path))
+        if config["repository"] != repo or config.get("fallback_handoff") != "target-v1":
+            return False, None
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, pp.PipelineError):
+        return False, None
+    try:
+        # The comment mirror also covers closed PRs, outside the open queue
+        # snapshot. Let next reconcile known intents and rescan once this
+        # mirror is 30 minutes old, even if the search has no other members.
+        if (merge_checkpoint.blocks_fallback(repo, None)
+                or merge_ci_dispatch.source_wait(task, profile, data) is not None
+                or not pp.recent_quiet_merge_comment_index(config, max_age_seconds=30 * 60)):
+            return True, None
+    except (OSError, ValueError, pp.PipelineError):
+        return True, None
+    return True, {"action": "defer", "mode": "tool", "defer_for": "2m",
+                  "reason": f"MERGE waiting on local admission hold for PR #{number} ({head[:8]})",
+                  "profile_id": profile_id, "queue_id": "merge"}
+
+
 def _progress_facts(values):
     from .merge_admission_progress import VerifiedProgress, pp
     facts = {}
@@ -297,6 +359,27 @@ def released_progress(task):
         return dict(releases) if baseline.get("task_id") == task.id and isinstance(releases, dict) else {}
     except (TypeError, ValueError):
         return {}
+
+
+def recovery_hold_wait(task, target):
+    """Recheck a single-flight recovery election against its durable exact-head hold."""
+    if not isinstance(target, dict) or target.get("stage") != "integration-merge-recovery":
+        return None
+    number, head = target.get("number"), target.get("head")
+    if (type(number) is not int or number <= 0 or not isinstance(head, str)
+            or not re.fullmatch(r"[0-9a-f]{40}", head)):
+        return None
+    try:
+        holds = json.loads(db.get_setting(PREFIX + str(task.series_id)) or "{}")
+    except (TypeError, ValueError):
+        return None
+    hold = holds.get(str(number)) if isinstance(holds, dict) else None
+    if (not isinstance(hold, dict) or hold.get("stage") != "merge" or hold.get("head") != head
+            or type(hold.get("at")) not in {int, float} or not 0 <= time.time() - hold["at"] < TTL):
+        return None
+    reason = " ".join(str(hold.get("reason") or "").split())[:240]
+    return {"action": "defer", "mode": "tool", "defer_for": "10m",
+            "reason": f"Слияние ждёт решения по PR #{number} ({head[:8]}). {reason}".rstrip()}
 
 
 def progress_attempt_blocked(task, data):
@@ -431,7 +514,7 @@ def register_review_target(task, number, head):
 
 
 def register_target(task, number, head, stage, *, config_sha256=None, ordinary_gate=None, source_token=None,
-                    native_done=False):
+                    recovery_history=None, native_done=False):
     """Remember a validated tool election, never an executor's claimed target."""
     if (stage not in {"review", "merge"}
             or not getattr(task, "series_id", None) or type(number) is not int or number <= 0
@@ -457,6 +540,8 @@ def register_target(task, number, head, stage, *, config_sha256=None, ordinary_g
             "head": head.lower(), "number": number, "started_at": started,
             "gate": digest([started, ordinary_gate]), "source_token": source_token,
         }
+        if recovery_history is not None:
+            baseline["merge_source_election"]["recovery_history"] = recovery_history
         if native_done:
             baseline["merge_source_election"]["native_done"] = True
     db.set_setting(MODE + str(task.series_id), "1")

@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from . import gh_meter  # noqa: F401 - optional pool CLI accounting
 from .pipeline_errors import PipelineError
 from .pipeline_markers import has_review_again
 
@@ -247,7 +248,7 @@ class GitHub:
         self.timeout_seconds = timeout_seconds
 
     def run(self, *args: str, input_value=None, allow=(0,),
-            timeout_seconds: int | None = None, graphql_errors: bool = False) -> str:
+            timeout_seconds: int | None = None, graphql_errors: bool = False, return_status=False) -> str | tuple[int, str]:
         data = None
         if input_value is not None:
             data = json.dumps(input_value, ensure_ascii=False)
@@ -276,9 +277,18 @@ class GitHub:
                     return result.stdout
             message = (result.stderr or result.stdout or f"gh exited {result.returncode}").strip()
             raise PipelineError(message)
-        return result.stdout
+        return (result.returncode, result.stdout) if return_status else result.stdout
 
     def json(self, *args: str, input_value=None, graphql_errors: bool = False):
+        if len(args) == 2 and args[0] == "api" and input_value is None and not graphql_errors:
+            from . import rest_revalidate as rr
+            if rr.READ.fullmatch(args[1]) and rr.enabled():
+                try:
+                    secret = pipeline_lease_key(create=False)
+                except (PipelineError, OSError):
+                    pass
+                else:
+                    return rr.read(self, args[1], secret)
         raw = self.run(*args, input_value=input_value, graphql_errors=graphql_errors)
         try:
             return json.loads(raw)
@@ -301,6 +311,10 @@ def load_config(path: str) -> dict:
     if "/" not in data["repository"] or not isinstance(data["health_command"], list):
         raise PipelineError("invalid repository or health_command")
     data.setdefault("base_branch", "main")
+    # Opt in per scheduler queue, including after sync reloads pipelinectl.json.
+    # An explicit repository policy always wins over the local default.
+    if os.environ.get("PP_PIPELINE_READY_OWNER_REPO") == data["repository"]:
+        data.setdefault("ready_owner_merge", True)
     if type(data.get("tail_durable_drain", False)) is not bool:
         raise PipelineError("tail_durable_drain must be a boolean")
     data.setdefault("merge_method", "merge")
@@ -329,6 +343,10 @@ def load_config(path: str) -> dict:
         raise PipelineError("fallback_handoff must be legacy or target-v1")
     if not isinstance(data.get("sync_base_before_health", False), bool):
         raise PipelineError("sync_base_before_health must be a boolean")
+    if type(data.get("verify_base_at_fallback", False)) is not bool:
+        raise PipelineError("verify_base_at_fallback must be a boolean")
+    if data.get("verify_base_at_fallback") and not data.get("sync_base_before_health"):
+        raise PipelineError("verify_base_at_fallback requires sync_base_before_health")
     data.setdefault("base_sync_timeout_seconds", 60)
     if (not isinstance(data["base_sync_timeout_seconds"], int)
             or isinstance(data["base_sync_timeout_seconds"], bool)
@@ -408,7 +426,8 @@ def queue_priority(item: dict, config: dict, now: datetime | None = None) -> int
     return base - boost
 
 
-def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> bool:
+def sync_base_before_health(config: dict, *, working_dir: str | None = None,
+                            verify_only: bool = False) -> bool:
     """Fast-forward a clean base checkout before running repository health.
 
     Repository-owned health tools are versioned with the project. Running one
@@ -417,6 +436,8 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
     cannot be updated safely. Untracked review artifacts are intentionally
     allowed; tracked changes are not. Return whether the opt-in sync ran.
     """
+    if verify_only and (not working_dir or not config.get("sync_base_before_health")):
+        raise PipelineError("read-only base verification requires the election checkout")
     if not config.get("sync_base_before_health", False):
         return False
 
@@ -424,7 +445,10 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
     timeout = int(config.get("base_sync_timeout_seconds", 60))
 
     def git(*args: str):
-        command = ["git", "-c", "maintenance.auto=false", *args]
+        command = ["git", "-c", "maintenance.auto=false"]
+        if verify_only:
+            command.append("--no-optional-locks")
+        command.extend(args)
         try:
             result = subprocess.run(
                 command, capture_output=True, text=True,
@@ -440,6 +464,16 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
             raise PipelineError(f"cannot synchronize {base} before health: {detail}")
         return result.stdout.strip()
 
+    if verify_only:
+        # Election already fast-forwarded this exact checkout. Recheck the
+        # authoritative ref without fetching into the sandbox's protected .git.
+        ref = f"refs/heads/{base}"
+        live = git("ls-remote", "--exit-code", "--refs", "origin", ref)
+        head = git("rev-parse", "--verify", "HEAD")
+        if (not re.fullmatch("[0-9a-f]{40}", head) or live != f"{head}\t{ref}"
+                or git("rev-parse", "--verify", f"refs/remotes/origin/{base}") != head):
+            raise PipelineError("base differs from the remote or tracking ref; start a new election")
+
     branch = git("branch", "--show-current")
     if branch != base:
         raise PipelineError(
@@ -449,6 +483,10 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
         raise PipelineError(
             f"cannot synchronize {base} before health: checkout has tracked changes"
         )
+    if verify_only:
+        if git("rev-parse", "--verify", "HEAD") != head:
+            raise PipelineError("base moved during verification; start a new election")
+        return True
     # The health contract only consumes the authoritative base branch. Fetching
     # and pruning every remote branch turns each gate into a repository-wide
     # ref scan, which is needlessly expensive on large/slow worktrees and can
@@ -462,9 +500,9 @@ def sync_base_before_health(config: dict, *, working_dir: str | None = None) -> 
 
 
 def run_health(config: dict, *, config_path: str | None = None,
-               working_dir: str | None = None, meter=None) -> dict:
+               working_dir: str | None = None, meter=None, verify_only=False) -> dict:
     synced_base = str(config.get("base_branch") or "main")
-    synchronized = sync_base_before_health(config, working_dir=working_dir)
+    synchronized = sync_base_before_health(config, working_dir=working_dir, verify_only=verify_only)
     if synchronized and config_path is not None:
         source_path = (str(Path(working_dir) / config_path)
                        if working_dir is not None and not Path(config_path).is_absolute()
@@ -1147,6 +1185,19 @@ def _pending_from_merge_comment_index(state: dict) -> list[dict]:
     )
 
 
+def recent_quiet_merge_comment_index(config: dict, *, max_age_seconds: int) -> bool:
+    """Back off polling only after a recent complete scan with no open intent."""
+    path = _merge_comment_index_path(config)
+    if not path.is_absolute():
+        return False
+    state = _load_merge_comment_index(path, config)
+    if not state["initialized"] or state["checkpoint"] is None:
+        return False
+    checkpoint = _parse_github_timestamp(state["checkpoint"], field="checkpoint")
+    return (0 <= (_utc_now() - checkpoint).total_seconds() < max_age_seconds
+            and not _pending_from_merge_comment_index(state))
+
+
 def _sync_merge_comment_index(gh: GitHub, config: dict, state: dict) -> None:
     # Capture the watermark before issuing the first page.  A full backfill can
     # take many minutes; advancing to max(updated_at) from its eventual result
@@ -1700,86 +1751,77 @@ def next_fix(gh: GitHub, config: dict, *, config_path: str | None = None) -> dic
     return fix_handoff.create(config, health, candidate, reservation)
 
 
-def _elect_review_candidate(config: dict, health: dict,
-                            candidates: list[dict]) -> tuple[dict | None, dict | None, dict]:
-    """Reserve the first free candidate and preserve queue order atomically."""
+def _elect_review_candidate(config: dict, health: dict, candidates: list[dict],
+                            admissible=lambda _item: True) -> tuple[dict | None, dict | None, dict]:
+    """Select the first admissible free target, preserving an existing task's election."""
     replicas = _configured_replica_count()
     typed_owned_task = (config.get('technical_handoff', {}).get('enabled') is True
                         and _pipeline_task_id(required=False) is not None)
-    if replicas == 1 and not typed_owned_task:
-        return candidates[0], None, health
-    if (config.get("review_completion_gate") != "target-v1"
-            or config.get("fallback_handoff") != "target-v1"):
-        raise PipelineError(
-            "replicated REVIEW requires review_completion_gate and "
-            "fallback_handoff to be target-v1")
-    task_id = _pipeline_task_id(required=True)
-    task_started_at = _pipeline_task_started_at(required=True)
-    ownership_kind = _provider_ownership_kind(required=True)
-    from . import db as scheduler_db
-
+    needs_reservation = replicas > 1 or typed_owned_task
     unavailable = set()
-    selected = None
-    reservation = None
-    candidate_keys = [_target_key(candidate) for candidate in candidates]
-    own = next((item for item in scheduler_db.list_pipeline_target_reservations(
-        repository=config["repository"])
-                if int(item["task_id"]) == task_id), None)
-    if own is not None:
-        own_key = (own["stage"], int(own["number"]), own["head"])
-        if own_key not in candidate_keys:
-            # One task means one immutable election envelope. A repeated next
-            # after HEAD/eligibility changed must not delete the old fence and
-            # silently start reviewing a different PR.
+    busy_numbers = set()
+    own = None
+    if needs_reservation:
+        if (config.get("review_completion_gate") != "target-v1"
+                or config.get("fallback_handoff") != "target-v1"):
             raise PipelineError(
-                "existing pipeline target reservation is no longer eligible; "
-                "start a new task")
-        selected_index = candidate_keys.index(own_key)
-        selected = candidates[selected_index]
-        unavailable.update(candidate_keys[:selected_index])
-        reservation = scheduler_db.reserve_pipeline_target(
-            config["repository"], own["stage"], int(own["number"]), own["head"],
-            task_id, int(config.get(
-                "target_reservation_ttl_seconds",
-                config.get("review_lease_seconds", 7200),
-            )),
-            task_started_at=task_started_at,
-            ownership_kind=ownership_kind,
-            **({'strict_lifetime': True} if typed_owned_task else {}),
-        )
-        if reservation is not None:
-            return selected, reservation, _review_health_without_targets(
-                health, unavailable)
-        # The listed lease may have expired and been taken between the read
-        # and the renewal transaction. This task already observed an exact
-        # target, so it must not silently retarget within the same envelope.
-        raise PipelineError(
-            "existing pipeline target reservation was lost; start a new task")
-    for candidate in candidates:
-        target_stage, number, head = _target_key(candidate)
-        reservation = scheduler_db.reserve_pipeline_target(
-            config["repository"], target_stage, number, head, task_id,
-            int(config.get(
-                "target_reservation_ttl_seconds",
-                config.get("review_lease_seconds", 7200),
-            )),
-            task_started_at=task_started_at,
-            ownership_kind=ownership_kind,
-            **({'strict_lifetime': True} if typed_owned_task else {}),
-        )
-        if reservation is not None:
-            selected = candidate
-            break
-        unavailable.add((target_stage, number, head))
-    if selected is None:
-        return None, None, health
+                "replicated REVIEW requires review_completion_gate and "
+                "fallback_handoff to be target-v1")
+        task_id = _pipeline_task_id(required=True)
+        task_started_at = _pipeline_task_started_at(required=True)
+        ownership_kind = _provider_ownership_kind(required=True)
+        from . import db as scheduler_db
 
-    # fallback_target's election proof expects its target at the head of the
-    # executable queue. Targets skipped solely because another local replica
-    # owns them are removed from this immutable health view. The later fallback
-    # gate uses the fresh global allowlist in membership mode, not this filter.
-    return selected, reservation, _review_health_without_targets(
-        health, unavailable)
+        candidate_keys = [_target_key(candidate) for candidate in candidates]
+        reservations = scheduler_db.list_pipeline_target_reservations(repository=config["repository"])
+        for row in reservations:
+            if int(row["task_id"]) == task_id:
+                own = row
+            else:
+                busy_numbers.add(row["number"])
+        if own is not None:
+            own_key = (own["stage"], int(own["number"]), own["head"])
+            if own_key not in candidate_keys:
+                raise PipelineError(
+                    "existing pipeline target reservation is no longer eligible; start a new task")
+            index = candidate_keys.index(own_key)
+            unavailable.update(candidate_keys[:index])
+            candidates = [candidates[index]]
+
+    owner = health.get("integration_owner") or {}
+    for candidate in candidates:
+        number = candidate["number"]
+        if number in busy_numbers:
+            unavailable.add(_target_key(candidate))
+            continue
+        if not admissible(candidate):
+            # Only fresh, independent content targets can yield to a later PR.
+            if own is not None or candidate.get("stage") != "review" or number == owner.get("number"):
+                break
+            unavailable.add(_target_key(candidate))
+            continue
+        reservation = None
+        if needs_reservation:
+            stage, number, head = _target_key(candidate)
+            reservation = scheduler_db.reserve_pipeline_target(
+                config["repository"], stage, number, head, task_id,
+                int(config.get("target_reservation_ttl_seconds",
+                               config.get("review_lease_seconds", 7200))),
+                task_started_at=task_started_at,
+                ownership_kind=ownership_kind,
+                **({'strict_lifetime': True} if typed_owned_task else {}),
+            )
+            if reservation is None:
+                if own is not None:
+                    raise PipelineError(
+                        "existing pipeline target reservation was lost; start a new task")
+                unavailable.add((stage, number, head))
+                continue
+        # Targeted fallback proves first position in this election. Later publication
+        # gates still check the elected target against fresh authoritative state.
+        view = _review_health_without_targets(health, unavailable) if unavailable else health
+        return candidate, reservation, view
+    return None, None, health
 
 
 def fallback_target(config: dict, health: dict, stage: str, target: dict, reason: str,
@@ -1874,23 +1916,45 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
     candidates = candidates + parallel
     if not candidates:
         return {"action": "empty", "verdict": "ПУСТО", "reason": review_empty_reason(health)}
+    from .review_routing_policy import off_fence
+
+    first_fence = None
+
+    def admissible(candidate):
+        nonlocal first_fence
+        if routing_policy["enabled"] and candidate.get("stage") == "review":
+            return True
+        fence = off_fence(gh, config, candidate["number"])
+        if fence is None:
+            return True
+        if first_fence is None:
+            first_fence = fence
+        return False
+
     item, reservation, election_health = _elect_review_candidate(
-        config, health, candidates)
+        config, health, candidates, admissible)
     if item is None:
+        if first_fence is not None:
+            return first_fence
         return {
             "action": "wait", "verdict": "ПУСТО",
             "reason": "all current REVIEW targets are reserved by other replicas",
         }
-    if not routing_policy['enabled'] or item.get('stage')!='review':
-        from .review_routing_policy import off_fence
-        fenced = off_fence(gh, config, item['number'])
-        if fenced is not None:
-            return fenced
+    parallel_selected = any(_target_key(item) == _target_key(selected) for selected in parallel)
+    result = _dispatch_review(gh, config, item, reservation, election_health,
+                              config_path=config_path, typed=routing_policy["enabled"],
+                              parallel_selected=parallel_selected)
+    if first_fence and result["action"] == "fallback" and "handoff" not in result:
+        # A legacy full-skill fallback can pick the original, fenced queue head.
+        return first_fence
+    return result
+
+
+def _dispatch_review(gh, config, item, reservation, election_health, *,
+                     config_path, typed, parallel_selected):
     replica_count = _configured_replica_count()
     if replica_count > 1 and reservation is None:
         raise PipelineError("replicated REVIEW election did not reserve its target")
-    parallel_selected = any(_target_key(item) == _target_key(selected)
-                            for selected in parallel)
     if item.get("stage") == "pre-review-validation":
         if config.get("fallback_handoff") != "target-v1":
             raise PipelineError(
@@ -1902,7 +1966,7 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
         )
     if item.get("stage") != "review":
         reason = "integration/base-sync state requires the full skill"
-        carry = _owner_carry(gh, config, health, item)
+        carry = _owner_carry(gh, config, election_health, item)
         if carry and carry["verdict"] in {"proven", "pending"}:
             return {"action": "wait", "verdict": "ПУСТО", "number": item["number"],
                     "reason": "base-sync carry: MERGE merges this owner without a new "
@@ -1913,12 +1977,12 @@ def next_review(gh: GitHub, config: dict, *, config_path: str | None = None) -> 
             config, election_health, "review", item, reason,
             reservation=reservation,
         )
-    if routing_policy['enabled']:
+    if typed:
         from .review_routing_adapter import next_review as next_typed_review
-        typed = next_typed_review(gh, config, config_path=config_path, item=item,
+        response = next_typed_review(gh, config, config_path=config_path, item=item,
                                   reservation=reservation, health=election_health)
-        if typed is not None:
-            return typed
+        if response is not None:
+            return response
     completion_gate = config.get("review_completion_gate", "health")
     if completion_gate == "target-v1" and not content_review_elected(
             election_health, item):
@@ -2234,6 +2298,21 @@ def merge_review_proof(gh, config, number, snapshot, *, health=None, merged=Fals
     return proof(epoch(snapshot, config['trusted_account']), snapshot['headRefOid'], config['trusted_account'])
 
 
+def ordinary_merge_ready(gh, config, status, checks, snapshot, intent=None):
+    ready, reason = checks_ready(config, checks)
+    if not ready:
+        return False, reason
+    state, mergeable = status.get("mergeStateStatus"), status.get("mergeable")
+    if mergeable == "MERGEABLE" and state == "CLEAN":
+        return True, reason
+    reason = f"mergeStateStatus={state}, mergeable={mergeable}"
+    if mergeable == "MERGEABLE" and state == "UNSTABLE" and intent is not None:
+        from .reserved_merge_checks import verify_optional_bench
+        ok, detail = verify_optional_bench(gh, config, intent, snapshot, status.get("body") or "")
+        return ok, f"{reason}: {detail}"
+    return False, reason
+
+
 def pending_merge_action(gh: GitHub, config: dict, intent: dict) -> dict:
     pr = gh.json("api", f"repos/{config['repository']}/pulls/{intent['number']}")
     if pr.get("merged") is True:
@@ -2270,15 +2349,18 @@ def pending_merge_action(gh: GitHub, config: dict, intent: dict) -> dict:
     if (hashlib.sha256(body.encode("utf-8")).hexdigest() != intent["body_sha256"] or
             same_repo_closing_issues(body, config["repository"]) != intent["issues"]):
         return {"action": "fallback", "reason": "merge cleanup payload changed"}
-    ready, reason = checks_ready(config, checks)
-    if status.get("mergeStateStatus") != "CLEAN" or status.get("mergeable") != "MERGEABLE" or not ready:
+    ready, reason = ordinary_merge_ready(gh, config, status, checks, snapshot, intent)
+    if not ready:
         return {"action": "wait", "reason": reason, "number": intent["number"]}
     lease = {"version": 1, "stage": "merge", "repository": config["repository"],
              "number": intent["number"], "head": intent["head"],
              "snapshot": digest(snapshot), "proof": established, "intent": intent}
-    return {"action": "merge", "target": {"number": intent["number"], "head": intent["head"]},
-            "lease": encode_lease(lease),
-            "complete": "run the same command with: complete merge --lease <lease>"}
+    result = {"action": "merge", "target": {"number": intent["number"], "head": intent["head"]},
+              "lease": encode_lease(lease),
+              "complete": "run the same command with: complete merge --lease <lease>"}
+    if status.get("mergeStateStatus") == "UNSTABLE":
+        result["warning"] = reason
+    return result
 
 
 def _base_sync_owner_action(gh: GitHub, config: dict, owner: dict) -> dict | None:
@@ -2551,11 +2633,11 @@ def _barrier_blocks_merge(health: dict, lease: dict) -> bool:
                 and all(item.get("pr") == lease.get("number") for item in barriers))
 
 
-def _ready_owner_action(gh: GitHub, config: dict, health: dict) -> dict | None:
+def _ready_owner_action(gh: GitHub, config: dict, health: dict, *, intent=None) -> dict | None:
     """No branch update and no inferred carry: exact-HEAD ready owner only.
 
-    A fresh current-epoch trusted ship permits direct completion; historical
-    carry authorization still goes through the canonical full lineage gate.
+    Require a current review and the canonical ship gate, including verification
+    of the entire lineage for a ship that predates the synchronization.
     """
     from .fallback_handoff import validate_health
     validate_health(health)
@@ -2572,19 +2654,26 @@ def _ready_owner_action(gh: GitHub, config: dict, health: dict) -> dict | None:
     status, checks = pr_checks(gh, config, number)
     if checks_in_progress(config, checks):
         return {"action": "wait", "number": number, "reason": "required CI checks are still running"}
-    if status.get("mergeStateStatus") != "CLEAN" or status.get("mergeable") != "MERGEABLE":
+    if intent is not None and (intent["head"] != head or intent["number"] != number):
+        return None
+    ready, reason = ordinary_merge_ready(gh, config, status, checks, snapshot, intent)
+    if not ready:
+        if intent is not None:
+            return {"action": "wait", "number": number, "reason": reason}
         return None
     info = epoch(snapshot, config["trusted_account"])
     validate_epoch_safety(info, config["trusted_account"])
     established = proof(info, head, config["trusted_account"])
     if (not established or established.get("outcome") != "reviewed"
-            or not current_ship_authorized(gh, config, number, snapshot, info=info)
-            or not checks_ready(config, checks)[0]):
+            or not current_ship_authorized(gh, config, number, snapshot, info=info)):
         return None
     lease = {"version": 1, "stage": "merge", "repository": config["repository"],
              "number": number, "head": head, "snapshot": digest(snapshot),
              "proof": established, "ready_owner": True, "owner_stage": owner["stage"]}
-    return {"action": "merge", "target": owner, "lease": encode_lease(lease)}
+    result = {"action": "merge", "target": owner, "lease": encode_lease(lease)}
+    if status.get("mergeStateStatus") == "UNSTABLE":
+        result["warning"] = reason
+    return result
 
 
 def next_merge(gh: GitHub, config: dict, *, config_path: str | None = None) -> dict:
@@ -2595,7 +2684,10 @@ def next_merge(gh: GitHub, config: dict, *, config_path: str | None = None) -> d
             health = run_health(config, config_path=config_path)
             owner = health.get("integration_owner") or {}
             if owner.get("number") == pending[0].get("number") and health.get("state") != "red":
-                ready = _ready_owner_action(gh, config, health)
+                existing = None if action.get("carry") == "proven" else pending[0]
+                ready = _ready_owner_action(gh, config, health, intent=existing)
+                if ready and ready.get("action") == "wait":
+                    return ready
                 if ready and ready.get("action") == "merge":
                     lease = decode_lease(ready["lease"])
                     lease["intent"] = pending[0]
@@ -2790,8 +2882,11 @@ def _complete_ordinary_merge(gh, config, lease, *, config_path=None, typed_guard
                                    intent=lease.get('intent')):
         raise PipelineError("trusted ship changed before cleanup intent")
     status, checks = pr_checks(gh, config, lease["number"])
-    ready, reason = checks_ready(config, checks)
-    if status.get("mergeStateStatus") != "CLEAN" or status.get("mergeable") != "MERGEABLE" or not ready:
+    # Only an authenticated reservation already present when this request
+    # started can resume through an isolated optional bench failure.
+    existing_intent = lease.get("intent") if typed_guard is None else None
+    ready, reason = ordinary_merge_ready(gh, config, status, checks, snapshot, existing_intent)
+    if not ready:
         raise PipelineError(f"merge is no longer ready: {reason}")
     body = status.get("body") or ""
 
@@ -2844,8 +2939,8 @@ def _complete_ordinary_merge(gh, config, lease, *, config_path=None, typed_guard
         if health.get("state") == "red" or _barrier_blocks_merge(health, lease):
             raise PipelineError("integration owner changed after cleanup intent")
     status, checks = pr_checks(gh, config, lease["number"])
-    ready, reason = checks_ready(config, checks)
-    if status.get("mergeStateStatus") != "CLEAN" or status.get("mergeable") != "MERGEABLE" or not ready:
+    ready, reason = ordinary_merge_ready(gh, config, status, checks, snapshot, existing_intent)
+    if not ready:
         raise PipelineError(f"merge is no longer ready after cleanup intent: {reason}")
     current_body = status.get("body") or ""
     if (hashlib.sha256(current_body.encode("utf-8")).hexdigest() != intent["body_sha256"] or
@@ -2859,31 +2954,83 @@ def _complete_ordinary_merge(gh, config, lease, *, config_path=None, typed_guard
                      input_value={"merge_method": config["merge_method"], "sha": lease["head"]})
     if result.get("merged") is not True:
         raise PipelineError(result.get("message") or "GitHub did not confirm merge")
-    return recover_merge_cleanup(gh, config, intent)
+    completed = recover_merge_cleanup(gh, config, intent)
+    if status.get("mergeStateStatus") == "UNSTABLE":
+        completed["warning"] = reason
+    return completed
 
 
 def _tail_command(args, config):
     import sqlite3
     from .tail_discovery import discover
-    from .tail_store import backlog
+    from .tail_store import backlog, record_drain_event
+
+    command = args.command
+    repository, base = config["repository"].lower(), config["base_branch"]
 
     try:
-        if args.command == "tail-backlog":
-            return backlog(config["repository"].lower(), base=config["base_branch"],
-                           limit=args.limit, after=args.after)
-        if args.command != "tail-discover" and not config.get("tail_durable_drain", False):
+        if command == "tail-backlog":
+            return backlog(repository, base=base, limit=args.limit, after=args.after)
+        if command not in ("tail-discover", "tail-reconcile") and not config.get("tail_durable_drain", False):
             raise PipelineError("durable TAIL processing is disabled in this config")
         gh = GitHub(timeout_seconds=config["github_timeout_seconds"])
-        if args.command == "tail-discover":
+        if command == "tail-discover":
             return discover(gh, config, args.max_pages)
         from . import tail_drain
-        if args.command == "tail-next":
-            return tail_drain.next_candidates(gh, config)
-        if args.command == "tail-gate":
-            return tail_drain.gate(gh, config, args.number, args.version)
-        return tail_drain.create(gh, config, args.number, args.version, args.item, args.context_file)
+        try:
+            if command == "tail-next":
+                result = tail_drain.next_candidates(gh, config)
+            elif command == "tail-gate":
+                result = tail_drain.gate(gh, config, args.number, args.version)
+            elif command == "tail-reconcile":
+                result = tail_drain.reconcile(gh, config, args.number)
+            elif command == "tail-restore":
+                result = tail_drain.restore(gh, config, args.number, args.version, args.item, args.issue)
+            else:
+                result = tail_drain.create(gh, config, args.number, args.version, args.item, args.context_file)
+        except PipelineError as exc:
+            try:
+                record_drain_event(repository, base, failure=str(exc))
+            except sqlite3.Error:
+                pass  # Report the original failure to the operator.
+            raise
+        _observe_tail_drain(repository, base, result)
+        return result
     except sqlite3.Error as exc:
         raise PipelineError(f"TAIL local index: {exc}") from exc
+
+
+def _observe_tail_drain(repository, base, result):
+    import sqlite3
+    from .tail_store import record_drain_event
+
+    evidence = [result]
+    for row in result.get("observations", ()):
+        evidence.append(row)
+        evidence.extend(row.get("recovery") or ())
+    failure = next((row.get("reason") or row["state"] for row in evidence
+                    if row.get("state") in ("invalid-source", "ambiguous-create")), None)
+    if result.get("errors"):
+        failure = result["errors"][0].get("reason") or "reconciliation incomplete"
+    try:
+        stamps = [
+            row["completed_at"] for row in evidence
+            if row.get("completed_at") and (
+                row.get("state") == "item-done"
+                or (row.get("state") == "resolved" and row.get("completion_kind") in ("legacy", "versioned"))
+            )
+        ]
+        if stamps:
+            latest = max(stamps, key=lambda value: datetime.fromisoformat(value.replace("Z", "+00:00")))
+            record_drain_event(repository, base, completed_at=latest)
+        elif result["action"] == "tail-create" and result.get("state") == "item-done":
+            record_drain_event(repository, base)
+        if failure:
+            record_drain_event(repository, base, failure=failure)
+    except (sqlite3.Error, ValueError) as exc:
+        # A local metrics failure cannot turn an observed issue into an
+        # unknown external result or encourage retry of its creation.
+        result["diagnostics_error"] = f"TAIL local index: {exc}"
 
 
 def run(argv=None) -> int:
@@ -2900,14 +3047,19 @@ def run(argv=None) -> int:
     tail_backlog.add_argument("--json", action="store_true", help="emit JSON (the default)")
     tail_backlog.add_argument("--limit", type=int, default=100)
     tail_backlog.add_argument("--after", type=int, default=0, help="last PR number from the previous page")
+    tail_reconcile = sub.add_parser("tail-reconcile", help="check prior TAIL writes without modifying GitHub")
+    tail_reconcile.add_argument("--number", type=int, help="inspect a specific discovered PR")
     sub.add_parser("tail-next", help="classify due PRs for the canonical TAIL procedure")
-    for name in ("tail-gate", "tail-create"):
+    for name in ("tail-gate", "tail-create", "tail-restore"):
         target = sub.add_parser(name)
         target.add_argument("--number", type=int, required=True)
-        target.add_argument("--version", required=True, help="source version returned by tail-next")
-        if name == "tail-create":
+        target.add_argument("--version", required=True, help="source version returned by tail-next or tail-reconcile")
+        if name in ("tail-create", "tail-restore"):
             target.add_argument("--item", type=int, required=True, help="verified issue item selected by the TAIL worker")
+        if name == "tail-create":
             target.add_argument("--context-file", type=Path, help="UTF-8 explanation from checking the current base branch")
+        if name == "tail-restore":
+            target.add_argument("--issue", type=int, required=True, help="existing GitHub issue for the exact source")
     from . import merge_checkpoint, merge_ci_wait
     merge_checkpoint.add_arguments(sub.add_parser("merge-checkpoint"))
     merge_ci_wait.add_arguments(sub.add_parser("merge-ci-wait"))
@@ -2917,8 +3069,12 @@ def run(argv=None) -> int:
     source_refresh_parser = sub.add_parser("source-refresh")
     source_refresh_parser.add_argument("--profile", required=True)
     source_refresh_parser.add_argument("--final", action="store_true")
+    source_refresh_parser.add_argument("--reuse-fix-cache-only", action="store_true")
+    source_refresh_parser.add_argument("--allow-deferred-insights-read", action="store_true")
     budget_refresh_parser = sub.add_parser("budget-refresh")
     budget_refresh_parser.add_argument("--profile", required=True)
+    from . import pipeline_budget_status
+    pipeline_budget_status.add_arguments(sub.add_parser("budget-status", help="read the locally observed budget for an existing FIX skill"))
     routing_parser = sub.add_parser("validate-routing-report")
     routing_parser.add_argument("--report", required=True)
     routing_parser.add_argument("--head", required=True)
@@ -2930,6 +3086,12 @@ def run(argv=None) -> int:
     progress_parser = sub.add_parser("inspect-merge-progress")
     progress_parser.add_argument("--number", required=True, type=int)
     progress_parser.add_argument("--head", required=True)
+    prepared = sub.add_parser("inspect-prepared-merge", help="verify a conflicted merge index before publishing intent")
+    prepared.add_argument("--number", type=int, required=True)
+    prepared.add_argument("--source", required=True)
+    prepared.add_argument("--base", required=True)
+    prepared.add_argument("--tree", required=True)
+    prepared.add_argument("--working-dir", type=Path, required=True)
     next_parser = sub.add_parser("next")
     next_parser.add_argument("stage", choices=("review", "merge", "fix"))
     gate_parser = sub.add_parser("gate-fallback")
@@ -2955,6 +3117,8 @@ def run(argv=None) -> int:
     complete_lease.add_argument("--lease-file")
     complete_parser.add_argument("--report")
     args = parser.parse_args(argv)
+    if args.command == "budget-status":
+        return pipeline_budget_status.execute(args)
     if args.command == "merge-checkpoint":
         return merge_checkpoint.execute(args)
     if args.command == "merge-ci-wait":
@@ -2965,6 +3129,10 @@ def run(argv=None) -> int:
         arguments = ["--profile", args.profile]
         if getattr(args, "final", False):
             arguments.append("--final")
+        if getattr(args, "reuse_fix_cache_only", False):
+            arguments.append("--reuse-fix-cache-only")
+        if getattr(args, "allow_deferred_insights_read", False):
+            arguments.append("--allow-deferred-insights-read")
         return source_refresh_run(arguments, budget_only=args.command == "budget-refresh")
     try:
         if getattr(args, "lease_file", None):
@@ -2983,7 +3151,8 @@ def run(argv=None) -> int:
             value = inspect_file(args.report, args.head)
         elif args.command == "capabilities":
             value = capabilities(config)
-        elif args.command in ("tail-backlog", "tail-discover", "tail-next", "tail-gate", "tail-create"):
+        elif args.command in ("tail-backlog", "tail-discover", "tail-reconcile", "tail-next", "tail-gate",
+                              "tail-create", "tail-restore"):
             value = _tail_command(args, config)
         else:
             gh = GitHub()
@@ -3001,6 +3170,17 @@ def run(argv=None) -> int:
             elif args.command == "inspect-routing-positive":
                 from .review_routing_positive import live
                 value = live(gh, config, args.number, purpose=args.stage)
+            elif args.command == "inspect-prepared-merge":
+                from . import merge_done_proof
+                try:
+                    result = merge_done_proof.prepare_before_intent(
+                        gh, config, number=args.number, source=args.source, base=args.base,
+                        tree=args.tree, working_dir=args.working_dir)
+                except merge_done_proof.UnsupportedProof as exc:
+                    print(json.dumps({"state": "needs-resolution", "number": args.number,
+                                      "reason": str(exc), "product_mutation_authorized": False}, ensure_ascii=False))
+                    return 1
+                value = dict(result, state="verified", product_mutation_authorized=False)
             elif args.command == "inspect-merge-progress":
                 from .merge_admission_progress import observe
                 value = observe(gh, config, args.config, args.number, args.head)

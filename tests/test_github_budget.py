@@ -34,6 +34,29 @@ def _limits(*, core=5000, search=30, graphql=5000, reset=None):
     }
 
 
+@pytest.mark.parametrize("snapshot,live", [(4970, 1305), (800, 4300), (4700, 0)])
+def test_pool_claim_checks_rest_outside_scan(monkeypatch, snapshot, live):
+    from promptpilot import pool_worker
+    pi = pipeline_insights
+    limits = _limits(core=snapshot)
+    profile = _profile()
+    profile["github_budget"].update(
+        verify_rest_core=True, costs={k: {"core": 1200, "graphql": 1000, "search": 12}
+                                      for k in pi._GITHUB_BUDGET_ROUTES})
+    monkeypatch.setattr(pi, "_profiles", lambda: {"project": profile})
+    monkeypatch.setattr(pi, "_gh_api_json", lambda args, value=None: (
+        {"resources": limits} if args == ["rate_limit"] else
+        {"data": {"viewer": {"login": "owner"},
+                  "rateLimit": {**limits["graphql"], "resetAt": limits["graphql"]["reset_at"]}}}))
+    probes = []
+    monkeypatch.setattr(pi, "_live_rest_core", lambda login: probes.append(login) or _limits(core=live)["core"])
+    assert pool_worker.budget(profile)["remaining"]["core"] == min(snapshot, live)
+    assert probes == ["owner"]
+    monkeypatch.setattr(pi, "_live_rest_core", lambda _: pytest.fail("verification is off"))
+    profile["github_budget"]["verify_rest_core"] = False
+    assert pool_worker.budget(profile)["remaining"]["core"] == snapshot
+
+
 def _profile(*, execution=None, minimum=None):
     queue = {
         "id": "review", "title": "Review", "capacity": 1,
@@ -100,6 +123,45 @@ def test_public_wip_gate_explains_existing_scan_lease(isolated_db, monkeypatch):
     result = pipeline_insights.dispatch_gate(task)
     assert result["action"] == "defer"
     assert result["wip_diagnostics"]["snapshot"]["refresh_state"] == "scan_in_progress"
+
+
+@pytest.mark.parametrize("busy_retry_seconds", [5, 120])
+def test_worker_retries_wip_at_scan_retry_without_loading_provider(
+        isolated_db, monkeypatch, busy_retry_seconds):
+    profile = _profile_with_costs(core=0)
+    profile["github_budget"]["busy_retry_seconds"] = busy_retry_seconds
+    profile["queues"][0]["dispatch_gate"] = {"backpressure": {
+        "max_active": 10, "active_fields": ["review_backlog"],
+        "candidate_field": "fix_candidates"}}
+    monkeypatch.setattr(pipeline_insights, "_profiles", lambda: {"example": profile})
+    monkeypatch.setattr(pipeline_insights, "_cache", {})
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("A busy WIP scan must not start GitHub, preflight or a provider")
+
+    monkeypatch.setattr(pipeline_insights, "_github_rate_limits", forbidden)
+    monkeypatch.setattr(pipeline_insights, "_github_search", forbidden)
+    monkeypatch.setattr(pipeline_insights, "execution_route", forbidden)
+    monkeypatch.setattr(worker, "load_providers", forbidden)
+    lease = isolated_db.acquire_pipeline_scan_lease("github-default", "existing-scanner", 600)
+    assert lease["acquired"]
+    task = _running_task(isolated_db, "Example - REVIEW")
+    hold_key = f"pipeline_item_holds:v1:{task.series_id}"
+    holds = '{"123":{"reason":"awaiting runtime","at":1}}'
+    isolated_db.set_setting(hold_key, holds)
+    before = datetime.now(timezone.utc)
+
+    worker.execute_task(task)
+
+    after = datetime.now(timezone.utc)
+    deferred = isolated_db.get_task(task.id)
+    assert deferred.status.value == "pending"
+    assert before + timedelta(seconds=busy_retry_seconds) <= deferred.scheduled_at
+    assert deferred.scheduled_at <= after + timedelta(seconds=busy_retry_seconds)
+    assert "scan_in_progress" in deferred.error
+    assert isolated_db.get_setting(hold_key) == holds
+    assert isolated_db.acquire_pipeline_scan_lease(
+        "github-default", "another-scanner", 600)["acquired"] is False
 
 
 def test_public_wip_gate_retains_real_scan_denial_beside_allowed_zero_cost_view(isolated_db, monkeypatch):
@@ -795,6 +857,65 @@ def test_essential_snapshot_cache_check_is_inside_shared_lease(isolated_db, monk
             profile, "queues", profile_id="example", budget_route="insights") as decision:
         assert decision["admission_priority"] == 10
         assert decision["allowed"] is False
+
+
+@pytest.mark.parametrize("code,remaining,login", [(200, 357, "Owner"), (403, 0, None)])
+def test_verified_core_denies_optimistic_rate_limit(isolated_db, monkeypatch, code, remaining, login):
+    pi = pipeline_insights
+    profile = _profile()
+    profile["github_budget"]["verify_rest_core"] = True
+    monkeypatch.setattr(pi, "_profiles", lambda: {"example": profile})
+    limits = _limits()
+    reset = limits["core"]["reset"] - 100
+    calls = []
+
+    def fake_api(args, value=None):
+        if args == ["rate_limit"]:
+            return {"resources": limits}
+        return {"data": {"viewer": {"login": "owner"},
+                "rateLimit": {**limits["graphql"], "resetAt": limits["graphql"]["reset_at"], "cost": 1}}}
+
+    def probe(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=int(code != 200), stdout=(
+            f"HTTP/2.0 {code}\r\nX-RateLimit-Resource: core\r\nX-RateLimit-Limit: 5000\r\n"
+            f"x-ratelimit-used: {5000-remaining}\r\nX-Ratelimit-Remaining: {remaining}\r\n"
+            f"X-RateLimit-Reset: {reset}\r\n\r\n" + json.dumps({"login": login})))
+
+    monkeypatch.setattr(pi, "_gh_api_json", fake_api)
+    monkeypatch.setattr(pi, "_gh_executable", lambda: "gh")
+    monkeypatch.setattr(pi.subprocess, "run", probe)
+    with pi._github_scan_admission(profile, "test") as decision:
+        assert not decision["allowed"]
+        core = pi._github_rate_limits()["core"]
+        assert core["remaining"] == remaining and core["reset"] == reset
+        assert calls == [["gh", "api", "--include", "user"]]
+        with pytest.raises(pi._GitHubRateLimitUnavailable):
+            if code == 200:
+                pi._live_rest_core("someone-else")
+            else:
+                monkeypatch.setattr(pi.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout="private"))
+                pi._live_rest_core("owner")
+
+
+def test_meter_keeps_live_reset_separate_from_conservative_admission(monkeypatch):
+    pi = pipeline_insights
+    limits = _limits()
+    limits["core"]["remaining"] = 200
+    live = dict(limits["core"], remaining=300, reset=limits["core"]["reset"]-50)
+
+    def fake_api(args, value=None):
+        if args == ["rate_limit"]:
+            return {"resources": limits}
+        return {"data": {"viewer": {"login": "owner"},
+                         "rateLimit": {**limits["graphql"], "resetAt": limits["graphql"]["reset_at"]}}}
+
+    monkeypatch.setattr(pi, "_gh_api_json", fake_api)
+    monkeypatch.setattr(pi, "_live_rest_core", lambda login: live)
+    measured = {}
+    limits_read = pi._github_rate_limits(verify_rest_core=True, measured_core=measured)
+    assert limits_read["core"]["remaining"] == 200
+    assert measured == live
 
 
 def test_unavailable_rate_limit_fails_closed_without_scan(

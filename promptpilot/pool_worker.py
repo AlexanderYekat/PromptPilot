@@ -1,0 +1,583 @@
+"""Outbound-only coordinator client. Remote responses never supply executable commands."""
+from contextvars import ContextVar
+from datetime import timezone
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from .pool import RESOURCES, STAGES, in_hours
+
+current = ContextVar("pool_attempt", default=None)
+
+
+def result_summary(task):
+    """Report the local reason category only. Never forward raw stderr or task data."""
+    if task.status.value not in {"pending", "rate_limited"}:
+        return (task.verdict or "")[:160]
+    error = task.error or ""
+    if task.status.value == "rate_limited":
+        reason = "Лимит провайдера"
+    elif error.startswith("Проверка окружения исполнителя"):
+        reason = "Проверка окружения исполнителя"
+    elif error.startswith(("GitHub API", "GitHub budget", "Журнал резервов GitHub")):
+        reason = "Бюджет GitHub API"
+    elif error.startswith(("GitHub scan уже выполняется", "Required pipeline snapshot unavailable: refresh_blocked=scan_in_progress")):
+        reason = "Идёт локальное сканирование GitHub"
+    elif error.startswith(("Required pipeline snapshot", "WIP: обновление снимка",
+                           "WIP: свежий полный снимок", "WIP: нет полного снимка")):
+        reason = "Нет свежего снимка очереди"
+    elif error.startswith("WIP:"):
+        reason = "Ограничение приёма задач"
+    elif error.startswith("Pool"):
+        reason = "Координатор не подтвердил запуск"
+    else:
+        reason = "Отложено, см. локальное расписание"
+    deadlines = [dt.astimezone(timezone.utc) for dt in (task.next_run_at, task.scheduled_at) if dt]
+    if deadlines:
+        reason += " · повтор " + max(deadlines).strftime("%d.%m %H:%M:%S UTC")
+    return reason
+
+
+class Client:
+    def __init__(self, config):
+        self.config = config
+        match = re.fullmatch(r"http://127\.0\.0\.1:(\d{1,5})", config["url"])
+        if not match or not config["token"] or not config["node"] or not config["repository"]:
+            raise ValueError("Invalid coordinator configuration")
+        self.port = int(match[1])
+        self.ssh = config.get("ssh")
+        if self.ssh is not None and not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", self.ssh):
+            raise ValueError("Invalid SSH destination")
+
+    @classmethod
+    def local(cls):
+        return cls(json.loads(Path(os.environ["PP_POOL_CONFIG"]).read_text(encoding="utf-8-sig")))
+
+    def call(self, action, **params):
+        config = self.config
+        body = json.dumps(dict(params, node=config["node"], repository=config["repository"]))
+        if self.ssh:
+            envelope = {"action": action, "token": config["token"], "data": json.loads(body)}
+            result = subprocess.run(
+                ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
+                 self.ssh, "python3 ~/.local/share/promptpilot-coordinator/pool.py exchange"],
+                input=json.dumps(envelope).encode() + b"\n", capture_output=True, timeout=16, check=True)
+            return json.loads(result.stdout)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=8)
+        try:
+            conn.request("POST", "/v1/" + action, body,
+                         {"Authorization": "Bearer " + config["token"], "Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"pool {action} HTTP {response.status}")
+            return json.loads(response.read(16384))
+        finally:
+            conn.close()
+
+
+def account_windows(executable):
+    """Read usage without opening a conversation. The configured native CLI is local only."""
+    messages = [
+        dict(id=1, method="initialize", params=dict(clientInfo=dict(name="promptpilot", version="1"))),
+        dict(method="initialized"),
+        dict(id=2, method="account/rateLimits/read", params={}),
+    ]
+    with subprocess.Popen([executable, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as proc:
+        timer = threading.Timer(10, proc.kill)
+        timer.start()
+        try:
+            for message in messages:
+                proc.stdin.write(json.dumps(message).encode()+b"\n")
+            proc.stdin.flush()
+            for line in proc.stdout:
+                response = json.loads(line)
+                if response.get("id") != 2:
+                    continue
+                limits = response["result"]["rateLimits"]
+                if limits.get("limitId") not in ("codex", None):
+                    return {}
+                at = int(time.time())
+                windows = {}
+                for key in ("primary", "secondary"):
+                    item = limits.get(key) or {}
+                    slot = str(item.get("windowDurationMins"))
+                    if slot in ("300", "10080") and item["resetsAt"] > at:
+                        windows[slot] = [int(item["usedPercent"]), int(item["resetsAt"]), at]
+                return windows
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            timer.cancel()
+    return {}
+
+
+_limit_cache = {}
+
+
+def codex_windows(root, now):
+    """Read recent local usage events only. No extra model or API calls."""
+    from datetime import datetime
+
+    windows = {}
+    files = []
+    for day in (now, now-86400):
+        folder = root / datetime.fromtimestamp(day).strftime("%Y/%m/%d")
+        files.extend(folder.glob("rollout-*.jsonl"))
+    for path in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:6]:
+        with path.open("rb") as stream:
+            stream.seek(max(0, path.stat().st_size-524288))
+            for line in reversed(stream.readlines()):
+                if b'"rate_limits"' not in line or b'"token_count"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                    payload = event["payload"]
+                    if event["type"] != "event_msg" or payload["type"] != "token_count":
+                        continue
+                    limits = payload["rate_limits"]
+                    if not limits or limits.get("limit_id") != "codex":
+                        continue
+                    at = int(datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp())
+                    for key in ("primary", "secondary"):
+                        item = limits.get(key) or {}
+                        slot = str(item.get("window_minutes"))
+                        if slot in ("300", "10080") and now-86400 < at <= now and item["resets_at"] > now:
+                            if slot not in windows or windows[slot][2] < at:
+                                windows[slot] = [int(item["used_percent"]), int(item["resets_at"]), at]
+                    break
+                except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+                    continue
+    return windows
+
+
+HEAVY_STAGES = frozenset({"fix", "review", "merge"})
+
+
+def disk_snapshot(working_dir=None):
+    """Check local paths only. Never send filesystem paths to the coordinator."""
+    import shutil
+    paths = {os.environ.get("PP_DATA_DIR") or str(Path.home()), str(Path.cwd())}
+    paths.update(os.environ[key] for key in ("TEMP", "TMP", "TMPDIR", "GOCACHE") if os.environ.get(key)
+                 and Path(os.environ[key]).is_dir())
+    if working_dir:
+        paths.add(str(working_dir))
+    if os.environ.get("PP_POOL_CONFIG"):
+        paths.add(str(Path(os.environ["PP_POOL_CONFIG"]).absolute().parent))
+    try:
+        free = min(shutil.disk_usage(p).free for p in paths)
+    except OSError:
+        free = -1
+    return {"disk_mib": free // (1024**2), "disk_floor": 5120}
+
+
+def fleet_snapshot(config):
+    info = {"scheduled": config.get("scheduled_only") is True}
+    if config.get("share_limits") is True:
+        root = config.get("usage_home") or os.environ.get("CODEX_HOME") or "~/.codex"
+        try:
+            info.update(codex_windows(Path(root).expanduser() / "sessions", int(time.time())))
+        except OSError:
+            pass
+        executable = config.get("quota_cli")
+        if executable and Path(executable).is_absolute():
+            now = int(time.time())
+            checked, windows = _limit_cache.get(executable, (0, {}))
+            if now-checked >= 600:
+                try:
+                    windows = account_windows(executable)
+                except Exception:
+                    windows = {}
+                _limit_cache[executable] = now, windows
+            for key, sample in windows.items():
+                if sample[1] > now and sample[2] >= info.get(key, [0, 0, 0])[2]:
+                    info[key] = sample
+        info["balance"] = config.get("quota_balance") is True
+    project = config.get("control_project")
+    if project:
+        from . import pipeline_execution_profiles as profiles
+        try:
+            if profiles._project(project)["repository"].lower() == config["repository"]:
+                state = profiles.read(project)
+                info["active"] = state["active"]
+                info["profiles"] = {name: " · ".join(
+                    k.upper()+" "+(r.get("model") or r["provider"])+" "+(r.get("effort") or "")
+                    for k, r in roles.items())[:300] for name, roles in list(state["profiles"].items())[:16]}
+        except Exception:
+            print("Local execution profiles unavailable", flush=True)
+    return info
+
+
+def outside_hours():
+    if not os.environ.get("PP_POOL_CONFIG"):
+        return False
+    try:
+        return not in_hours(Client.local().config.get("hours"), time.time())
+    except (ValueError, KeyError, TypeError, OSError):
+        return True
+
+
+def configure_scratch(config):
+    """Only the local operator may choose a private worker temp directory."""
+    import tempfile
+    directory = config.get("scratch_dir")
+    if directory is None:
+        return
+    path = Path(directory)
+    if not path.is_absolute() or not path.is_dir() or path.resolve(strict=True) != path:
+        raise ValueError("scratch_dir must be an existing absolute directory without links")
+    with tempfile.TemporaryFile(dir=path):
+        pass
+    os.environ.update(TEMP=directory, TMP=directory, TMPDIR=directory)
+    tempfile.tempdir = directory
+
+
+def announce(stop):
+    from . import db, pipeline_insights as pi
+    client = Client.local()
+    configure_scratch(client.config)
+
+    def loop():
+        while not stop.is_set():
+            try:
+                rows = db.list_series()
+                models = {s.get("model") for s in rows if s.get("model")}
+                ready = {}
+                watch = None
+                schedule = {}
+                disk = disk_snapshot()
+                # Remain online for ordinary scheduled claims, without volunteering
+                # for early dispatch, refill or CI probes on a limited account.
+                for row in rows:
+                    if row["paused"] or row["ended"] or row["next_status"] != "pending":
+                        continue
+                    task = db.get_task(row["next_task_id"])
+                    match = pi._matching_queue(task) if task else None
+                    if (match and match[1]["repository"].lower() == client.config["repository"]
+                            and match[2]["id"] in STAGES):
+                        deadlines = [int(t.timestamp()) for t in (getattr(task, "scheduled_at", None),
+                                                                   getattr(task, "next_run_at", None)) if t]
+                        if deadlines:
+                            schedule[match[2]["id"]] = max(deadlines)
+                        if client.config.get("scheduled_only") is True:
+                            continue
+                        if match[2]["id"] in HEAVY_STAGES and getattr(task, "working_dir", None):
+                            sample = disk_snapshot(task.working_dir)
+                            disk["disk_mib"] = min(disk["disk_mib"], sample["disk_mib"])
+                        ready[match[2]["id"]] = row["id"]
+                        if match[2]["id"] == "merge" and client.config.get("merge_watch") is True:
+                            watch = match[2]
+                info = fleet_snapshot(client.config)
+                info.update(disk)
+                from .gh_meter import recent
+                info["gh_calls"] = recent()
+                info["schedule"] = schedule
+                if disk["disk_mib"] < disk["disk_floor"]:
+                    for stage in HEAVY_STAGES:
+                        ready.pop(stage, None)
+                    watch = None
+                if (not in_hours(client.config.get("hours"), time.time()) or
+                        info.get("balance") and any(info.get(k, [0])[0] >= 90 for k in ("300", "10080"))):
+                    ready.clear()
+                    watch = None
+                reply = client.call("hello", fleet=info, models=", ".join(sorted(models))[:500],
+                                    available=list(ready), paused=db.is_paused(), merge_watch=bool(watch))
+                target = reply.get("profile")
+                if target and target != info.get("active") and target in info.get("profiles", {}):
+                    from . import pipeline_execution_profiles as profiles
+                    if not any(row.get("next_status") == "running" for row in rows):
+                        profiles.save(client.config["control_project"], target, None, activate=True)
+                        continue
+                if watch and reply.get("probe") and not db.is_paused():
+                    from . import pool_merge
+                    pool_merge.probe(client, reply["probe"], watch)
+                for stage in reply["wake"]:
+                    if stage in ready and not db.is_paused():
+                        db.request_pipeline_series_wake(ready[stage])
+            except Exception as exc:
+                print(f"Pool heartbeat unavailable ({type(exc).__name__})", flush=True)
+            stop.wait(30)
+    threading.Thread(target=loop, daemon=True, name="pp-pool-node").start()
+
+    def catalog_loop():
+        from . import pool_catalog
+        while not stop.is_set():
+            try:
+                pool_catalog.sync(client)
+            except Exception as exc:
+                print(f"Pool catalog unavailable ({type(exc).__name__})", flush=True)
+            try:
+                from . import pool_intake
+                if not db.is_paused():
+                    pool_intake.publish(client)
+            except Exception as exc:
+                print(f"Pool intake unavailable ({type(exc).__name__})", flush=True)
+            stop.wait(90)
+    threading.Thread(target=catalog_loop, daemon=True, name="pp-pool-catalog").start()
+
+
+def budget(profile, *, measure=False):
+    from . import pipeline_insights as pi
+    policy = pi._github_budget_policy(profile)
+    if not policy or not policy.get("costs"):
+        raise ValueError("pool requires a costed GitHub budget")
+    live = {}
+    limits = pi._github_rate_limits(verify_rest_core=policy.get("verify_rest_core", False),
+                                    **({"measured_core": live} if measure else {}))
+    return {**({"core_start": live} if live else {}), "cost": {k: max(row[k] for row in policy["costs"].values()) for k in RESOURCES},
+            "core_reset": limits["core"]["reset"],
+            "remaining": {k: limits[k]["remaining"] for k in RESOURCES},
+            "reserve": policy["minimum_remaining"]}
+
+
+def wait_for_local_scan(task, profile):
+    """Do not occupy the pool or spend a stage cooldown waiting for a dashboard scan."""
+    from . import merge_checkpoint, merge_election_source, pipeline_insights as pi
+    policy = pi._github_budget_policy(profile)
+    if not policy or merge_election_source._scan_owner(policy["lease_scope"]) is None:
+        return None
+    deadline = time.monotonic() + min(60, policy["busy_retry_seconds"])
+    while True:
+        if not merge_checkpoint._live_claim(task):
+            return "local task paused or changed"
+        if merge_election_source._scan_owner(policy["lease_scope"]) is None:
+            if pi._matching_queue(task)[1] != profile:
+                return "local profile changed"
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "local GitHub scan still running"
+        time.sleep(min(3, remaining))
+
+
+def acquire(task):
+    from . import pipeline_insights as pi
+    from .config import DEFAULT_CLI, load_providers
+    client = Client.local()
+    if not in_hours(client.config.get("hours"), time.time()):
+        return None, "outside working hours"
+    match = pi._matching_queue(task)
+    if not match or match[1]["repository"].lower() != client.config["repository"]:
+        return None, "unassigned project"
+    _, profile, queue = match
+    stage = queue["id"]
+    if stage in HEAVY_STAGES:
+        disk = disk_snapshot(getattr(task, "working_dir", None))
+        if disk["disk_mib"] < disk["disk_floor"]:
+            space = str(disk["disk_mib"])+" MiB" if disk["disk_mib"] >= 0 else "unknown"
+            return None, f"disk space {space}, need {disk['disk_floor']} MiB"
+    provider = load_providers().get(task.provider or DEFAULT_CLI, {})
+    if (stage not in STAGES or task.machine or task.detached or task.worktree or task.herdr_target
+            or provider.get("executor") == "herdr"
+            or pi._queue_replica_count(queue) != 1):
+        return None, "requires a dedicated local headless pipeline series"
+    fix = client.config.get("fix_config") if stage == "fix" else None
+    if fix and (not Path(fix).is_absolute() or not Path(fix).is_file() or queue.get("execution")):
+        return None, "invalid exact FIX configuration"
+    params = {"stage": stage, "exact": bool(fix)}
+    review = stage == "review" and client.config.get("signed_review") is True and review_tool(queue)
+    if review:
+        params["signed_review"] = True
+    check = client.call("check", **params)
+    if not check.get("ok"):
+        return None, check.get("wait", "not admitted")
+    wait = wait_for_local_scan(task, profile)
+    if wait:
+        return None, wait
+    if client.config.get("adaptive_budget") is True:
+        params.update(budget(profile, measure=True))
+    else:
+        params.update(budget(profile))
+    staged = check.get("resize") is True and bool(fix or review or (
+        stage == "merge" and (queue.get("execution") or {}).get("stage") == "merge"))
+    if staged:
+        costs = (pi._github_budget_policy(profile) or {}).get("costs") or {}
+        staged = "tool_preflight" in costs
+        if staged:
+            params["cost"] = dict(costs["tool_preflight"])
+    reply = client.call("claim", **params, attempt=f"{task.id}@{task.started_at.isoformat()}",
+                        model=f"{task.model or task.provider} {task.effort or ''}".strip())
+    if "ticket" not in reply:
+        return None, reply.get("wait", "not admitted")
+    if reply["exact"] and not (fix or review) or (fix and not reply["exact"]):
+        raise RuntimeError("Unexpected pool assignment")
+    attempt = Attempt(client, reply, stage, fix)
+    attempt.staged = staged
+    if client.config.get("adaptive_budget") is True:
+        attempt.login = (profile.get("priority_control") or {}).get("trusted_account")
+    return attempt, None
+
+
+class Attempt:
+    def __init__(self, client, reply, stage, fix):
+        self.client, self.stage, self.fix = client, stage, fix
+        self.ticket = reply["ticket"]
+        self.sharing = stage == "merge" and client.config.get("merge_watch") is True
+        self.merge_hint = reply.get("merge_hint") if self.sharing else None
+        self.review = stage == "review" and reply.get("exact") is True
+        self.excluded = reply["excluded"]
+        self.allowed = None
+        self.login = None
+        self.stop = threading.Event()
+        self.context = current.set(self)
+        threading.Thread(target=self.beat, daemon=True, name="pp-pool-lease").start()
+
+    def beat(self):
+        while not self.stop.wait(30):
+            try:
+                if not self.client.call("beat", ticket=self.ticket)["ok"]:
+                    return
+            except Exception:
+                # Keep retrying. A missed heartbeat cannot transfer ownership.
+                pass
+
+    def confirm(self, task, route):
+        if route.get("queue_id") != self.stage:
+            return False
+        if self.review:
+            preflight = route.get("preflight") or {}
+            if preflight.get("action") != "audit":
+                # Escalation and integration skills may re-elect. Require sole ownership.
+                return self.client.call("bind", ticket=self.ticket, exclusive=True)["ok"]
+            from .project_pipeline import decode_signed_lease
+            lease = decode_signed_lease(preflight["lease"])
+            target = preflight.get("target") or {}
+            number, head = target.get("number"), target.get("head")
+            if (route.get("mode") != "tool" or target.get("stage") != "review"
+                    or lease.get("stage") != "review" or lease.get("completion_gate") != "target-v1"
+                    or lease.get("repository", "").lower() != self.client.config["repository"]
+                    or number in self.excluded or number != lease.get("number")
+                    or not head or head != lease.get("head") or lease.get("expires_at", 0) <= time.time()):
+                return False
+            return self.client.call("bind", ticket=self.ticket, number=number, revision=head)["ok"]
+        if not self.fix:
+            return self.client.call("beat", ticket=self.ticket)["ok"]
+        reservation = route.get("pipeline_target_reservation") or {}
+        if (reservation.get("repository") != self.client.config["repository"]
+                or reservation.get("stage") not in ("fix-pr", "fix-issue")
+                or reservation.get("task_id") != task.id or not route.get("gate_command")
+                or reservation.get("number") in self.excluded or not route.get("next_already_run")
+                or (self.allowed is not None and reservation.get("number") not in self.allowed)):
+            return False
+        return self.client.call("bind", ticket=self.ticket, number=reservation["number"],
+                                revision=reservation["head"])["ok"]
+
+    def close(self, task, stopped):
+        self.stop.set()
+        if stopped and getattr(self, "sharing", False):
+            try:
+                from . import pool_merge
+                pool_merge.export(task)
+            except Exception as exc:
+                print(f"MERGE observation not shared ({type(exc).__name__})", flush=True)
+        current.reset(self.context)
+        if not stopped:
+            return
+        from . import db
+        latest = db.get_task(task.id)
+        if latest is not None and latest.status.value != "running":
+            sample = None
+            if getattr(self, "login", None):
+                try:
+                    from .pipeline_insights import _live_rest_core
+                    live = _live_rest_core(self.login)
+                    sample = {key: live[key] for key in ("remaining", "reset")}
+                except Exception:
+                    pass
+            deliver_finish(self.client, self.ticket, latest.status.value, result_summary(latest), sample)
+
+
+def deliver_finish(client, ticket, status, result, sample=None):
+    """Retry only a terminal receipt. A lost reply must not restart the stage."""
+    for delay in (0, 3, 10, 30):
+        if delay:
+            time.sleep(delay)
+        try:
+            return client.call("finish", ticket=ticket, status=status, result=result,
+                               **({"core_end": sample} if sample else {}))
+        except (OSError, subprocess.SubprocessError, http.client.HTTPException, json.JSONDecodeError):
+            if delay == 30:
+                raise
+
+
+def reserve_route(policy, limits):
+    attempt = current.get()
+    if not getattr(attempt, "staged", False):
+        return
+    try:
+        reply = attempt.client.call("resize", ticket=attempt.ticket, cost=policy["requested_cost"],
+                                    reserve=policy["minimum_remaining"],
+                                    remaining={k: limits[k]["remaining"] for k in RESOURCES})
+    except Exception as exc:
+        raise ValueError("pool reservation unavailable") from exc
+    if reply.get("ok") is not True:
+        raise ValueError("shared GitHub budget insufficient for execution")
+
+
+def adaptive_policy(policy, queue, route):
+    attempt = current.get()
+    if (not getattr(attempt, "login", None) or queue.get("id") != attempt.stage
+            or not ((attempt.fix and route == "fallback_targeted")
+                    or (attempt.review and route == "tool"))):
+        return policy
+    try:
+        from .pool_meter import adapt
+        reply = attempt.client.call("forecast", ticket=attempt.ticket)
+        return adapt(policy, reply, time.time())
+    except Exception:
+        return policy
+
+
+def review_tool(queue):
+    execution = queue.get("execution") or {}
+    command = execution.get("command") or []
+    return (execution.get("mode") == "tool" and execution.get("stage") == "review"
+            and not any(execution.get(k) for k in ("prompt", "prepare_review", "review_routing_protocol"))
+            and command[1:4] == ["-m", "promptpilot.project_pipeline", "--config"]
+            and command[5:] == ["next", "review"])
+
+
+def exact_election(task, queue):
+    attempt = current.get()
+    if getattr(attempt, "review", False):
+        if queue["id"] != "review" or not review_tool(queue):
+            raise RuntimeError("pool REVIEW changed during admission")
+        # REVIEW uses its signed target-v1 lease, without local replica reservations.
+        return None, attempt.excluded
+    if not attempt or not attempt.fix:
+        return None
+    if queue["id"] != "fix" or queue.get("execution") or task.machine or task.detached:
+        raise RuntimeError("pool FIX changed during admission")
+    return {"mode": "auto", "stage": "fix", "command": [
+        sys.executable, "-m", "promptpilot.project_pipeline", "--config", attempt.fix, "next", "fix"
+    ], "timeout_seconds": 360}, attempt.excluded
+
+
+def main():
+    """Check transport and assignment without claiming work or calling a model."""
+    import argparse
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument("--pr", type=int, help="Read shared PR metadata without contacting GitHub")
+    args = parser.parse_args()
+    client = Client(json.loads(args.config.read_text(encoding="utf-8-sig")))
+    if args.pr is not None:
+        print(json.dumps(client.call("cached-pr", number=args.pr)))
+        return
+    print(client.config["node"], client.config["repository"])
+    for stage in STAGES:
+        result = client.call("check", stage=stage, exact=bool(client.config.get("fix_config")))
+        print(stage.upper(), result.get("wait", "available"))
+
+
+if __name__ == "__main__":
+    main()
