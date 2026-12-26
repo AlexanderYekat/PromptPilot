@@ -108,7 +108,7 @@ function feedRenderDetail(item) {
     const template = document.createElement('template');
     template.innerHTML = renderLegacyTaskRow(cached.task);
     const legacy = template.content.querySelector('.task-detail');
-    if (legacy) advanced = `<details class="feed-advanced" data-feed-section="advanced"><summary>Параметры и управление заданием</summary>${legacy.outerHTML}</details>`;
+    if (legacy) advanced = `<div class="feed-controls">${taskVerdictHtml(cached.task)}${taskRetryButton(cached.task)}</div><details class="feed-advanced" data-feed-section="advanced"><summary>Параметры и управление заданием</summary>${legacy.outerHTML}</details>`;
   }
   return `<div class="feed-body"><p class="feed-objective">${feedEsc(value.objective || item.objective || '')}</p>
     <div class="feed-current"><b>${feedEsc(value.status_label || FEED_LABELS[value.status] || 'Нет данных')}</b><span>${feedEsc(value.status_reason || '')}</span></div>
@@ -277,7 +277,7 @@ function wfWizardExternalChanged() {
   const approval = document.getElementById('wfNewPlanApproval');
   approval.disabled = external;
   approval.closest('label').style.display = external ? 'none' : '';
-  for (const suffix of ['Provider','Model','Effort','Timeout','Worktree','Skip']) {
+  for (const suffix of ['Provider','Rights','Model','Effort','Timeout','Worktree','Skip']) {
     const field = document.getElementById('wfNewExecutor' + suffix);
     if (field) { field.disabled = external; field.closest('label').style.display = external ? 'none' : ''; }
   }

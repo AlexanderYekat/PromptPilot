@@ -502,6 +502,8 @@ def run_gates(workflow, scope, *, owned_snapshot):
         validate(candidate)
         if scope.get('validation_errors'):
             raise CandidateError('invalid_gate_inputs', '; '.join(scope['validation_errors']))
+        if scope['gate']['enabled'] and not commands:
+            raise CandidateError('empty_gate', 'Гейт включён, но нет команд проверки. Добавьте gate.commands или acceptance_gates этапа.')
         for index, (command, argv) in enumerate(zip(commands, scope['argv'])):
             if owned_snapshot and (index > 0 or 'inputs' in scope):
                 with db._connect() as conn:

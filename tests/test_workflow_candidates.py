@@ -39,6 +39,8 @@ def repo(tmp_path):
 
 def create(db, repo, slug='candidate', **config):
     cfg = {'candidate': {'enabled': True}, 'roles': {'executor': {'provider': None}, 'reviewer': {'provider': None}}}
+    # Successful reviews require a real check, even in a Git-pinned workflow.
+    cfg['gate'] = {'commands': [shell_python('import os; assert os.environ["PROMPTPILOT_CANDIDATE_SHA"]')]}
     cfg.update(config)
     wf = db.create_workflow(WorkflowCreate(slug=slug, objective='implement', repository_path=str(repo),
                                          candidate_branch='feature/candidate', config=cfg))
@@ -305,9 +307,13 @@ def test_powershell_expected_revision_and_unicode_path(isolated_db, repo):
     assert candidate['candidate_revision'] in decision.evidence[0]
 
 
-def test_external_handoff_uses_same_candidate_contract(isolated_db, repo):
+@pytest.mark.parametrize('enabled,with_command,expected', [
+    (True, True, 'PASS'), (True, False, 'HUMAN_REQUIRED'), (False, False, 'PASS'),
+])
+def test_external_handoff_uses_same_candidate_contract(isolated_db, repo, enabled, with_command, expected):
     from promptpilot.models import WorkflowExternalResult
-    wf = create(isolated_db, repo, stage={'execution_mode': 'external'})
+    wf = create(isolated_db, repo, stage={'execution_mode': 'external'},
+                gate={'enabled': enabled, 'commands': [shell_python('print(42)')] if with_command else []})
     waiting = workflows.request_external(wf.id, wf.state_version)
     assignment = workflows.external_assignment(wf.id)
     assert 'CANDIDATE_JSON' in assignment.assignment
@@ -320,7 +326,11 @@ def test_external_handoff_uses_same_candidate_contract(isolated_db, repo):
     candidate = candidates.list_candidates(wf.id)[0]
     assert candidate['executor_task_id'] is None
     assert candidate['executor_run_id'] == assignment.run_id
-    assert gate(isolated_db, wf).verdict.value == 'PASS'
+    decision = gate(isolated_db, wf)
+    assert decision.verdict.value == expected
+    if expected == 'HUMAN_REQUIRED':
+        assert 'empty_gate' in decision.summary
+        assert isolated_db.get_workflow(wf.id).status.value == 'awaiting_human'
 
 
 def test_concurrent_workflows_have_independent_child_environments(isolated_db, repo, monkeypatch):

@@ -39,6 +39,15 @@ load('async function retryTask(', 'async function cancelTask(');
     next_run_at: '2026-10-15T07:47:00Z', created_at: '2026-10-15T02:47:00Z',
     brief: {title: 'S1 · Проверить окружение', goal: 'Подтвердить готовность к измерениям.',
       context: 'pilot · Исполнитель · Раунд 2'}};
+  const feed = vm.createContext({...context, document: {
+    ...context.document,
+    createElement: () => ({content: {querySelector: () => ({outerHTML: '<div class="task-detail"></div>'})}}),
+  }, task});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../promptpilot/static/task-feed.js'), 'utf8'), feed);
+  vm.runInContext("feedDetails.set('abc', {task, detail: {}})", feed);
+  const item = {id:'abc', source_id:'local', kind:'task'};
+  assert.match(feed.feedRenderDetail(item), /Повторить сейчас/);
+  assert.doesNotMatch(feed.feedRenderDetail({...item, readonly:true}), /Повторить сейчас/);
   cards = [task];
   await context.loadTasks();
   assert.match(list.innerHTML, /Повторить сейчас/);
